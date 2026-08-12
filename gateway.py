@@ -253,14 +253,14 @@ class OllamaClient:
         self._models_at = 0.0
         self._model_lock = threading.Lock()
 
-    def _open(self, path, method="GET", body=None):
+    def _open(self, path, method="GET", body=None, api_key=None):
         data = None if body is None else json.dumps(body).encode("utf-8")
         request = Request(
             self.config.ollama_base_url + path,
             method=method,
             data=data,
             headers={
-                "Authorization": "Bearer " + self.config.ollama_api_key,
+                "Authorization": "Bearer " + (api_key or self.config.ollama_api_key),
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "User-Agent": "ollama-claude-desktop-gateway/1.0",
@@ -278,12 +278,12 @@ class OllamaClient:
                 "upstream_connection_error",
             ) from exc
 
-    def list_models(self, force=False):
+    def list_models(self, force=False, api_key=None):
         with self._model_lock:
             fresh = time.monotonic() - self._models_at < self.config.model_cache_seconds
             if self._models is not None and fresh and not force:
                 return list(self._models)
-            response = self._open("/api/tags")
+            response = self._open("/api/tags", api_key=api_key)
             try:
                 payload = json.load(response)
             finally:
@@ -293,15 +293,15 @@ class OllamaClient:
             self._models_at = time.monotonic()
             return list(self._models)
 
-    def chat(self, body):
-        response = self._open("/api/chat", method="POST", body=body)
+    def chat(self, body, api_key=None):
+        response = self._open("/api/chat", method="POST", body=body, api_key=api_key)
         try:
             return json.load(response)
         finally:
             response.close()
 
-    def chat_stream(self, body):
-        response = self._open("/api/chat", method="POST", body=body)
+    def chat_stream(self, body, api_key=None):
+        response = self._open("/api/chat", method="POST", body=body, api_key=api_key)
 
         def chunks():
             try:
@@ -341,13 +341,17 @@ def anthropic_family_tier(name):
 class ModelRegistry:
     """Expose Claude-looking aliases while retaining access to every cloud model."""
 
-    def __init__(self, client, config):
+    def __init__(self, client, config, pool=None):
         self.client = client
         self.config = config
+        self.pool = pool
         self._aliases = {}
 
     def _build(self, force=False):
-        upstream = self.client.list_models(force=force)
+        api_key = None
+        if self.pool is not None:
+            api_key = self.pool.current()
+        upstream = self.client.list_models(force=force, api_key=api_key)
         available = {model_name(item): item for item in upstream}
         aliases = {}
 
@@ -687,11 +691,60 @@ def anthropic_response(response, requested_model):
     }
 
 
+def is_exhausted(exc, config):
+    """True if a GatewayError from the upstream looks like a quota/usage failure."""
+    if exc.status in config.exhausted_statuses:
+        return True
+    if 400 <= exc.status < 500:
+        message = (exc.message or "").lower()
+        if any(pattern and pattern in message for pattern in config.exhausted_patterns):
+            return True
+    return False
+
+
+def all_exhausted_error():
+    return GatewayError(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        "All Ollama Cloud API keys are exhausted. Add a key to the keys file and "
+        "POST /keys/reload, or wait for the cooldown reset.",
+        "all_keys_exhausted",
+    )
+
+
 class GatewayApp:
     def __init__(self, config, client=None):
         self.config = config
+        self.pool = KeyPool(config)
         self.client = client or OllamaClient(config)
-        self.registry = ModelRegistry(self.client, config)
+        self.registry = ModelRegistry(self.client, config, self.pool)
+
+    def with_rotation(self, fn):
+        self.pool.revive_expired()
+        attempts = 0
+        while attempts < self.pool.size():
+            key = self.pool.current()
+            if key is None:
+                break
+            try:
+                return fn(key)
+            except GatewayError as exc:
+                if is_exhausted(exc, self.config):
+                    self.pool.mark_exhausted(self.pool.active_index, (exc.status, exc.message))
+                    if not self.pool.advance():
+                        break
+                    attempts += 1
+                    continue
+                raise
+        raise all_exhausted_error()
+
+    def chat_with_rotation(self, body):
+        return self.with_rotation(lambda key: self.client.chat(body, api_key=key))
+
+    def chat_stream_with_rotation(self, body):
+        return self.with_rotation(lambda key: self.client.chat_stream(body, api_key=key))
+
+    def list_models_with_rotation(self, force=False):
+        return self.with_rotation(lambda key: self.client.list_models(force=force, api_key=key))
 
 
 class GatewayHandler(BaseHTTPRequestHandler):
@@ -839,10 +892,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
             upstream_body = to_ollama_request(payload, self.app.registry)
             if payload.get("stream"):
-                chunks = self.app.client.chat_stream(upstream_body)
+                chunks = self.app.chat_stream_with_rotation(upstream_body)
                 self._stream(chunks, payload["model"], request_id)
             else:
-                response = self.app.client.chat(upstream_body)
+                response = self.app.chat_with_rotation(upstream_body)
                 self._json(HTTPStatus.OK, anthropic_response(response, payload["model"]), request_id)
         except GatewayError as exc:
             self._error(exc)

@@ -34,14 +34,14 @@ class FakeClient:
     def __init__(self):
         self.last_body = None
 
-    def list_models(self, force=False):
+    def list_models(self, force=False, api_key=None):
         return [
             {"model": "kimi-k2.7-code", "modified_at": "2026-07-01T00:00:00Z"},
             {"model": "deepseek-v4-pro", "modified_at": "2026-07-01T00:00:00Z"},
             {"model": "gpt-oss:20b", "modified_at": "2026-07-01T00:00:00Z"},
         ]
 
-    def chat(self, body):
+    def chat(self, body, api_key=None):
         self.last_body = body
         return {
             "message": {"role": "assistant", "content": "hello from Ollama"},
@@ -51,7 +51,7 @@ class FakeClient:
             "eval_count": 4,
         }
 
-    def chat_stream(self, body):
+    def chat_stream(self, body, api_key=None):
         self.last_body = body
         return iter(
             [
@@ -298,6 +298,144 @@ class KeyPoolTests(unittest.TestCase):
         self.assertIsNone(pool.current())
         self.assertTrue(pool.all_exhausted())
         os.unlink(path)
+
+
+class FakeBehaviorClient:
+    """A client whose chat response depends on the api_key used.
+
+    behaviors maps key -> ("ok", response_dict) | ("exhausted", status, msg) | ("error", status, msg).
+    Records the list of keys actually used in self.calls.
+    """
+
+    def __init__(self, behaviors):
+        self.behaviors = behaviors
+        self.calls = []
+
+    def list_models(self, force=False, api_key=None):
+        return [
+            {"model": "kimi-k2.7-code", "modified_at": "2026-07-01T00:00:00Z"},
+        ]
+
+    def chat(self, body, api_key=None):
+        self.calls.append(api_key)
+        default_ok = {
+            "message": {"role": "assistant", "content": "ok"},
+            "done": True, "done_reason": "stop",
+            "prompt_eval_count": 1, "eval_count": 1,
+        }
+        behavior = self.behaviors.get(api_key, ("ok", default_ok))
+        kind = behavior[0]
+        if kind == "ok":
+            return behavior[1] if behavior[1] is not None else default_ok
+        raise gateway.GatewayError(behavior[1], behavior[2], "upstream_api_error")
+
+    def chat_stream(self, body, api_key=None):
+        self.calls.append(api_key)
+        behavior = self.behaviors.get(api_key, ("ok", None))
+        kind = behavior[0]
+        if kind == "ok":
+            return iter([
+                {"message": {"role": "assistant", "content": "ok"}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "eval_count": 1},
+            ])
+        raise gateway.GatewayError(behavior[1], behavior[2], "upstream_api_error")
+
+
+class RotationAppMixin:
+    """Builds a GatewayApp with a KeyPool from a temp keys file and a given client."""
+
+    @staticmethod
+    def make_app(behaviors, keys):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "w") as handle:
+            handle.write("\n".join(keys) + "\n")
+        cfg = gateway.Config.__new__(gateway.Config)
+        cfg.host = "127.0.0.1"
+        cfg.port = 0
+        cfg.gateway_api_key = "test-gateway-key"
+        cfg.ollama_api_key = ""
+        cfg.ollama_base_url = "https://example.invalid"
+        cfg.request_timeout = 1
+        cfg.model_cache_seconds = 300
+        cfg.keys_file = path
+        cfg.exhausted_statuses = {402, 429}
+        cfg.exhausted_patterns = ["quota", "limit", "usage", "insufficient", "exhausted"]
+        cfg.key_cooldown_seconds = 3600
+        cfg.route_overrides = {
+            "claude-sonnet-4-6": "kimi-k2.7-code",
+            "claude-opus-4-8": "deepseek-v4-pro",
+            "claude-haiku-4-5-20251001": "gpt-oss:20b",
+        }
+        client = FakeBehaviorClient(behaviors)
+        app = gateway.GatewayApp(cfg, client=client)
+        app._keys_path = path
+        app._fake_client = client
+        return app
+
+
+class KeyRotationTests(unittest.TestCase):
+    def _request(self, app, payload):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("POST", "/v1/messages", json.dumps(payload),
+                          {"Authorization": "Bearer test-gateway-key", "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            return resp.status, data
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            os.unlink(app._keys_path)
+
+    def _msg_payload(self):
+        return {"model": "claude-sonnet-4-6", "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}]}
+
+    def test_first_key_exhausted_rotates_to_second(self):
+        behaviors = {
+            "ollama-aaa": ("exhausted", 402, "quota exceeded"),
+            "ollama-bbb": ("ok", None),
+        }
+        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
+        status, data = self._request(app, self._msg_payload())
+        self.assertEqual(status, 200)
+        self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
+
+    def test_all_keys_exhausted_returns_503(self):
+        behaviors = {
+            "ollama-aaa": ("exhausted", 402, "quota exceeded"),
+            "ollama-bbb": ("exhausted", 429, "rate limit exceeded"),
+        }
+        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
+        status, data = self._request(app, self._msg_payload())
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(data)["error"]["type"], "all_keys_exhausted")
+
+    def test_non_exhaustion_error_is_passed_through_without_rotation(self):
+        behaviors = {
+            "ollama-aaa": ("error", 500, "internal server error"),
+            "ollama-bbb": ("ok", None),
+        }
+        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
+        status, data = self._request(app, self._msg_payload())
+        self.assertEqual(status, 500)
+        self.assertEqual(app._fake_client.calls, ["ollama-aaa"])  # did not burn key bbb
+
+    def test_body_pattern_match_on_4xx_rotates(self):
+        behaviors = {
+            "ollama-aaa": ("exhausted", 400, "usage limit reached for this key"),
+            "ollama-bbb": ("ok", None),
+        }
+        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
+        status, data = self._request(app, self._msg_payload())
+        self.assertEqual(status, 200)
+        self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
 
 
 if __name__ == "__main__":

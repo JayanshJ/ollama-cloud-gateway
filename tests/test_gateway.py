@@ -468,6 +468,30 @@ class KeyRotationTests(unittest.TestCase):
             thread.join(timeout=2)
             os.unlink(app._keys_path)
 
+    def test_revived_key_is_used_when_active_index_points_at_exhausted_key(self):
+        # Reproduces the final-review Critical bug: after staggered exhaustion
+        # + partial cooldown revival, the next request must succeed using the
+        # revived key, not 503.
+        behaviors = {"ollama-aaa": ("ok", None), "ollama-bbb": ("ok", None)}
+        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
+        pool = app.pool
+        pool.config.key_cooldown_seconds = 60
+        times = [1000.0]
+        pool._clock = lambda: times[0]
+        # Exhaust aaa first (t=1000); advance moves active_index to bbb.
+        pool.mark_exhausted(0, (402, "quota"))
+        pool.advance()  # active_index -> 1 (bbb, active)
+        # Exhaust bbb (t=1020); advance fails (aaa still exhausted), active_index stays 1.
+        times[0] = 1020.0
+        pool.mark_exhausted(1, (402, "quota"))
+        pool.advance()  # returns False; active_index stays 1 (bbb, exhausted)
+        # Advance clock past aaa's cooldown (1000+60=1060) but not bbb's (1020+60=1080).
+        times[0] = 1061.0
+        # with_rotation calls revive_expired() itself, reviving aaa only.
+        status, _ = self._request(app, self._msg_payload())
+        self.assertEqual(status, 200)
+        self.assertEqual(app._fake_client.calls, ["ollama-aaa"])
+
 
 class KeysEndpointTests(unittest.TestCase):
     def _app(self, behaviors, keys):

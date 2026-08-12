@@ -739,7 +739,9 @@ class GatewayApp:
         while attempts < self.pool.size():
             index, key = self.pool.acquire()
             if key is None:
-                break
+                if not self.pool.advance():
+                    break
+                continue
             try:
                 return fn(key)
             except GatewayError as exc:
@@ -899,6 +901,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             self._require_auth()
             if path == "/keys/reload":
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length > 0:
+                    self.rfile.read(length)
                 self.app.pool.reload()
                 self._json(HTTPStatus.OK, self.app.pool.snapshot(), request_id)
                 return

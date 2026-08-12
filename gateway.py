@@ -858,6 +858,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._require_auth()
+            if path == "/keys":
+                self._json(HTTPStatus.OK, self.app.pool.snapshot())
+                return
             if path == "/v1/models":
                 query = parse_qs(urlparse(self.path).query)
                 try:
@@ -895,6 +898,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
         request_id = "req_" + uuid.uuid4().hex
         try:
             self._require_auth()
+            if path == "/keys/reload":
+                self.app.pool.reload()
+                self._json(HTTPStatus.OK, self.app.pool.snapshot(), request_id)
+                return
             payload = self._read_json()
             if path == "/v1/messages/count_tokens":
                 text = system_text(payload.get("system"))

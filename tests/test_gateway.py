@@ -469,5 +469,80 @@ class KeyRotationTests(unittest.TestCase):
             os.unlink(app._keys_path)
 
 
+class KeysEndpointTests(unittest.TestCase):
+    def _app(self, behaviors, keys):
+        return RotationAppMixin.make_app(behaviors, keys)
+
+    def _call(self, app, method, path, key="test-gateway-key"):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request(method, path, None, {"Authorization": "Bearer " + key})
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            return resp.status, data
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            os.unlink(app._keys_path)
+
+    def test_keys_snapshot_has_no_key_text(self):
+        app = self._app({}, ["ollama-aaa", "ollama-bbb"])
+        status, data = self._call(app, "GET", "/keys")
+        self.assertEqual(status, 200)
+        blob = data.decode("utf-8")
+        self.assertNotIn("ollama-aaa", blob)
+        self.assertNotIn("ollama-bbb", blob)
+        payload = json.loads(data)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["keys"][0]["status"], "active")
+
+    def test_keys_requires_auth(self):
+        app = self._app({}, ["ollama-aaa"])
+        status, _ = self._call(app, "GET", "/keys", key="wrong")
+        self.assertEqual(status, 401)
+
+    def test_keys_reload_picks_up_new_key(self):
+        app = self._app({}, ["ollama-aaa"])
+        # append a new key to the file, then reload
+        with open(app._keys_path, "a") as handle:
+            handle.write("ollama-bbb\n")
+        status, data = self._call(app, "POST", "/keys/reload")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["total"], 2)
+
+    def test_message_uses_rotation_through_http(self):
+        behaviors = {
+            "ollama-aaa": ("exhausted", 402, "quota exceeded"),
+            "ollama-bbb": ("ok", None),
+        }
+        app = self._app(behaviors, ["ollama-aaa", "ollama-bbb"])
+        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("POST", "/v1/messages",
+                         json.dumps({"model": "claude-sonnet-4-6", "max_tokens": 8,
+                                     "messages": [{"role": "user", "content": "hi"}]}),
+                         {"Authorization": "Bearer test-gateway-key", "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            os.unlink(app._keys_path)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -106,8 +106,9 @@ class KeyPool:
     never exposed through snapshot(); only per-index state is.
     """
 
-    def __init__(self, config):
+    def __init__(self, config, clock=time.monotonic):
         self.config = config
+        self._clock = clock
         self.keys = self._load()
         self.active_index = 0
         self.state = [
@@ -143,10 +144,12 @@ class KeyPool:
     def revive_expired(self):
         with self._lock:
             cooldown = self.config.key_cooldown_seconds
-            now = time.monotonic()
+            if cooldown <= 0:
+                return
+            now = self._clock()
             for record in self.state:
                 if record["status"] == "exhausted" and record["exhausted_at"] is not None:
-                    if cooldown <= 0 or now - record["exhausted_at"] >= cooldown:
+                    if now - record["exhausted_at"] >= cooldown:
                         record["status"] = "active"
                         record["exhausted_at"] = None
                         record["last_error"] = None
@@ -166,7 +169,7 @@ class KeyPool:
                 return
             self.state[index] = {
                 "status": "exhausted",
-                "exhausted_at": time.monotonic(),
+                "exhausted_at": self._clock(),
                 "last_error": {"status": error[0], "snippet": (error[1] or "")[:200]},
             }
 
@@ -203,7 +206,7 @@ class KeyPool:
                         "last_error": record["last_error"],
                     }
                 )
-            return out
+            return {"total": len(out), "active_index": self.active_index, "keys": out}
 
     def reload(self):
         """Re-read the keys file and merge in any newly added keys."""

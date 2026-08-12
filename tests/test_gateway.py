@@ -261,9 +261,20 @@ class KeyPoolTests(unittest.TestCase):
         os.unlink(path)
 
     def test_revive_expired_resets_key_past_cooldown(self):
-        pool, path = self._pool_from("ollama-aaa\n", cooldown=0)
+        times = [1000.0]
+
+        def fake_clock():
+            return times[0]
+
+        pool, path = self._pool_from("ollama-aaa\n", cooldown=60)
+        pool._clock = fake_clock
         pool.mark_exhausted(0, (402, "quota"))
-        # cooldown 0 -> already past cooldown -> revive
+        # within cooldown -> not revived
+        times[0] = 1030.0
+        pool.revive_expired()
+        self.assertIsNone(pool.current())
+        # past cooldown -> revived
+        times[0] = 1070.0
         pool.revive_expired()
         self.assertEqual(pool.current(), "ollama-aaa")
         os.unlink(path)
@@ -272,12 +283,20 @@ class KeyPoolTests(unittest.TestCase):
         pool, path = self._pool_from("ollama-aaa\nollama-bbb\n")
         pool.mark_exhausted(0, (402, "quota exceeded"))
         snap = pool.snapshot()
-        self.assertEqual(len(snap), 2)
-        self.assertEqual(snap[0]["status"], "exhausted")
-        self.assertEqual(snap[1]["status"], "active")
+        self.assertEqual(snap["total"], 2)
+        self.assertEqual(snap["keys"][0]["status"], "exhausted")
+        self.assertEqual(snap["keys"][1]["status"], "active")
         blob = json.dumps(snap)
         self.assertNotIn("ollama-aaa", blob)
         self.assertNotIn("ollama-bbb", blob)
+        os.unlink(path)
+
+    def test_cooldown_zero_disables_revive(self):
+        pool, path = self._pool_from("ollama-aaa\n", cooldown=0)
+        pool.mark_exhausted(0, (402, "quota"))
+        pool.revive_expired()
+        self.assertIsNone(pool.current())
+        self.assertTrue(pool.all_exhausted())
         os.unlink(path)
 
 

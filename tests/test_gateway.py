@@ -1,0 +1,205 @@
+import http.client
+import json
+import os
+import sys
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import gateway
+
+
+class TestConfig:
+    host = "127.0.0.1"
+    port = 0
+    gateway_api_key = "test-gateway-key"
+    ollama_api_key = "test-ollama-key"
+    ollama_base_url = "https://example.invalid"
+    request_timeout = 1
+    model_cache_seconds = 300
+    route_overrides = {
+        "claude-sonnet-4-6": "kimi-k2.7-code",
+        "claude-opus-4-8": "deepseek-v4-pro",
+        "claude-haiku-4-5-20251001": "gpt-oss:20b",
+    }
+
+
+class FakeClient:
+    def __init__(self):
+        self.last_body = None
+
+    def list_models(self, force=False):
+        return [
+            {"model": "kimi-k2.7-code", "modified_at": "2026-07-01T00:00:00Z"},
+            {"model": "deepseek-v4-pro", "modified_at": "2026-07-01T00:00:00Z"},
+            {"model": "gpt-oss:20b", "modified_at": "2026-07-01T00:00:00Z"},
+        ]
+
+    def chat(self, body):
+        self.last_body = body
+        return {
+            "message": {"role": "assistant", "content": "hello from Ollama"},
+            "done": True,
+            "done_reason": "stop",
+            "prompt_eval_count": 11,
+            "eval_count": 4,
+        }
+
+    def chat_stream(self, body):
+        self.last_body = body
+        return iter(
+            [
+                {"message": {"role": "assistant", "content": "", "thinking": "hidden"}, "done": False},
+                {"message": {"role": "assistant", "content": "hello "}, "done": False},
+                {"message": {"role": "assistant", "content": "stream"}, "done": False},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "eval_count": 2},
+            ]
+        )
+
+
+class GatewayHTTPTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = FakeClient()
+        app = gateway.GatewayApp(TestConfig(), client=cls.client)
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.port = cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=2)
+
+    def request(self, method, path, payload=None, key="test-gateway-key"):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        headers = {"Authorization": "Bearer " + key}
+        body = None
+        if payload is not None:
+            body = json.dumps(payload)
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response.status, response.getheader("content-type"), data
+
+    def test_health_does_not_require_auth(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        connection.request("GET", "/health")
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(response.read())["status"], "ok")
+        connection.close()
+
+    def test_models_are_anthropic_shaped_and_include_all_cloud_models(self):
+        status, _, data = self.request("GET", "/v1/models")
+        payload = json.loads(data)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"][0]["id"], "claude-sonnet-4-6")
+        self.assertTrue(all(item["type"] == "model" for item in payload["data"]))
+        self.assertTrue(all(item["anthropic_family_tier"] in ("haiku", "sonnet", "opus") for item in payload["data"]))
+        self.assertTrue(all("anthropic_family_tier" in item for item in payload["data"][3:]))
+        self.assertEqual(len(payload["data"]), 6)
+
+    def test_invalid_gateway_key_is_rejected(self):
+        status, _, data = self.request("GET", "/v1/models", key="wrong")
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(data)["error"]["type"], "authentication_error")
+
+    def test_nonstream_message_translation(self):
+        status, _, data = self.request(
+            "POST",
+            "/v1/messages",
+            {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 32,
+                "system": [{"type": "text", "text": "Be concise"}],
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            },
+        )
+        payload = json.loads(data)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["type"], "message")
+        self.assertEqual(payload["content"][0]["text"], "hello from Ollama")
+        self.assertEqual(self.client.last_body["model"], "kimi-k2.7-code")
+        self.assertEqual(self.client.last_body["messages"][0], {"role": "system", "content": "Be concise"})
+        self.assertEqual(self.client.last_body["options"]["num_predict"], 32)
+
+    def test_stream_is_anthropic_sse(self):
+        status, content_type, data = self.request(
+            "POST",
+            "/v1/messages",
+            {
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 16,
+                "stream": True,
+                "messages": [{"role": "user", "content": "Hi"}],
+            },
+        )
+        text = data.decode("utf-8")
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "text/event-stream")
+        self.assertIn("event: message_start", text)
+        self.assertIn("event: ping", text)
+        self.assertIn('"type":"text_delta","text":"hello "', text)
+        self.assertIn("event: message_stop", text)
+
+
+class TranslationTests(unittest.TestCase):
+    def test_model_family_tier_does_not_misclassify_120b_as_20b(self):
+        self.assertEqual(gateway.anthropic_family_tier("gpt-oss:120b"), "opus")
+        self.assertEqual(gateway.anthropic_family_tier("gpt-oss:20b"), "haiku")
+
+    def test_claude_desktop_internal_roles_are_supported(self):
+        messages = [
+            {"role": "system", "content": "System context"},
+            {"role": "developer", "content": [{"type": "text", "text": "Developer context"}]},
+            {"role": "human", "content": "Hello"},
+            {"role": "ai", "content": "Hi"},
+            {"role": "tool", "name": "read_file", "content": "file contents"},
+        ]
+        translated = gateway.translate_messages(messages)
+        self.assertEqual(translated[0], {"role": "system", "content": "System context"})
+        self.assertEqual(translated[1], {"role": "system", "content": "Developer context"})
+        self.assertEqual(translated[2], {"role": "user", "content": "Hello"})
+        self.assertEqual(translated[3], {"role": "assistant", "content": "Hi"})
+        self.assertEqual(translated[4], {"role": "tool", "content": "file contents", "tool_name": "read_file"})
+
+    def test_tool_use_and_result_round_trip_to_ollama_shape(self):
+        messages = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Berlin"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "24 C"}],
+            },
+        ]
+        translated = gateway.translate_messages(messages)
+        self.assertEqual(translated[0]["tool_calls"][0]["function"]["name"], "weather")
+        self.assertEqual(translated[1], {"role": "tool", "content": "24 C", "tool_name": "weather"})
+
+    def test_tool_response_becomes_anthropic_tool_use(self):
+        response = gateway.anthropic_response(
+            {
+                "message": {"content": "", "tool_calls": [{"function": {"name": "weather", "arguments": {"city": "Berlin"}}}]},
+                "done_reason": "stop",
+            },
+            "claude-sonnet-4-6",
+        )
+        self.assertEqual(response["stop_reason"], "tool_use")
+        self.assertEqual(response["content"][0]["type"], "tool_use")
+        self.assertEqual(response["content"][0]["input"], {"city": "Berlin"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,16 @@
+# Caddy TLS front for Claude Desktop.
+# Desktop connects to https://api.anthropic.com (-> 127.0.0.1 via /etc/hosts),
+# Caddy terminates TLS with the mkcert cert, proxies plaintext to ccrouter.
+
+api.anthropic.com {
+	tls ./certs/api.anthropic.com.pem ./certs/api.anthropic.com-key.pem
+
+	# Desktop's auth header is dropped here; ccrouter adds OLLAMA_API_KEY upstream.
+	reverse_proxy 127.0.0.1:15721 {
+		header_up Host api.anthropic.com
+	}
+
+	log {
+		output file ./caddy.log
+	}
+}

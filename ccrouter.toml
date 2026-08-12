@@ -1,0 +1,28 @@
+# ccrouter config — Anthropic /v1/messages  ->  Ollama cloud /v1/chat/completions
+# Docs: https://github.com/guo/ccrouter
+
+[proxy]
+port = 15721
+host = "127.0.0.1"
+log_level = "info"
+
+[active]
+profile = "ollama-cloud"
+
+[[profiles]]
+id = "ollama-cloud"
+name = "Ollama Cloud"
+base_url = "https://ollama.com/v1"
+api_key_env = "OLLAMA_API_KEY"
+format = "openai"
+
+# Claude Desktop (Third-Party Inference / Gateway mode) sends Anthropic-style model
+# names. Those names must look like real Anthropic models or Desktop rejects them.
+# We remap each tier to an Ollama cloud model. Edit to taste.
+# Cloud models: gpt-oss:120b, deepseek-v3.1:671b-cloud, qwen3-coder:480b-cloud,
+# kimi-k2:1t-cloud, glm-4.6:cloud
+[profiles.model_map]
+"claude-3-opus-20240229"      = "deepseek-v3.1:671b-cloud"   # heaviest reasoning tier
+"claude-3-5-sonnet-20241022"  = "qwen3-coder:480b-cloud"     # coding tier
+"claude-3-haiku-20240307"     = "gpt-oss:120b"               # fast/cheap tier
+default_model                 = "gpt-oss:120b"

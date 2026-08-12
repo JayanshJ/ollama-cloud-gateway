@@ -1,0 +1,881 @@
+#!/usr/bin/env python3
+"""Local Anthropic-compatible gateway for Ollama Cloud.
+
+Claude Desktop speaks the Anthropic Messages API. Ollama Cloud speaks the
+Ollama API. This server translates between the two protocols while keeping the
+real Ollama API key in the local .env file.
+"""
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import signal
+import sys
+import threading
+import time
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+LOG = logging.getLogger("ollama-gateway")
+MAX_BODY_BYTES = 50 * 1024 * 1024
+
+
+def load_dotenv(path):
+    """Load a small, dependency-free subset of .env syntax."""
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+load_dotenv(os.path.join(ROOT, ".env"))
+
+
+class GatewayError(Exception):
+    def __init__(self, status, message, error_type="api_error"):
+        super().__init__(message)
+        self.status = int(status)
+        self.message = message
+        self.error_type = error_type
+
+
+class Config:
+    def __init__(self):
+        self.host = os.getenv("GATEWAY_HOST", "127.0.0.1")
+        self.port = int(os.getenv("GATEWAY_PORT", "15721"))
+        self.gateway_api_key = os.getenv("GATEWAY_API_KEY", "ollama")
+        self.ollama_api_key = os.getenv("OLLAMA_API_KEY", "")
+        self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "https://ollama.com").rstrip("/")
+        self.request_timeout = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "600"))
+        self.model_cache_seconds = int(os.getenv("MODEL_CACHE_SECONDS", "300"))
+        self.route_overrides = {
+            "claude-sonnet-4-6": os.getenv("OLLAMA_SONNET_MODEL", "kimi-k2.7-code"),
+            "claude-opus-4-8": os.getenv("OLLAMA_OPUS_MODEL", "deepseek-v4-pro"),
+            "claude-haiku-4-5-20251001": os.getenv("OLLAMA_HAIKU_MODEL", "gpt-oss:20b"),
+        }
+
+        if not self.ollama_api_key:
+            raise GatewayError(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "OLLAMA_API_KEY is missing. Add it to .env before starting the gateway.",
+                "configuration_error",
+            )
+        if not self.gateway_api_key:
+            raise GatewayError(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "GATEWAY_API_KEY must not be empty.",
+                "configuration_error",
+            )
+
+
+def upstream_error(status, payload):
+    message = "Ollama Cloud request failed"
+    try:
+        decoded = json.loads(payload.decode("utf-8", errors="replace"))
+        if isinstance(decoded.get("error"), str):
+            message = decoded["error"]
+        elif isinstance(decoded.get("error"), dict):
+            message = decoded["error"].get("message", message)
+        elif decoded.get("message"):
+            message = str(decoded["message"])
+    except (ValueError, AttributeError):
+        text = payload.decode("utf-8", errors="replace").strip()
+        if text:
+            message = text[:500]
+
+    if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+        return GatewayError(
+            HTTPStatus.BAD_GATEWAY,
+            "Ollama Cloud rejected OLLAMA_API_KEY (upstream status %s)." % status,
+            "upstream_authentication_error",
+        )
+    return GatewayError(status, message[:1000], "upstream_api_error")
+
+
+class OllamaClient:
+    def __init__(self, config):
+        self.config = config
+        self._models = None
+        self._models_at = 0.0
+        self._model_lock = threading.Lock()
+
+    def _open(self, path, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = Request(
+            self.config.ollama_base_url + path,
+            method=method,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + self.config.ollama_api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "ollama-claude-desktop-gateway/1.0",
+            },
+        )
+        try:
+            return urlopen(request, timeout=self.config.request_timeout)
+        except HTTPError as exc:
+            payload = exc.read()
+            raise upstream_error(exc.code, payload) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise GatewayError(
+                HTTPStatus.BAD_GATEWAY,
+                "Could not reach Ollama Cloud: %s" % getattr(exc, "reason", exc),
+                "upstream_connection_error",
+            ) from exc
+
+    def list_models(self, force=False):
+        with self._model_lock:
+            fresh = time.monotonic() - self._models_at < self.config.model_cache_seconds
+            if self._models is not None and fresh and not force:
+                return list(self._models)
+            response = self._open("/api/tags")
+            try:
+                payload = json.load(response)
+            finally:
+                response.close()
+            models = payload.get("models", [])
+            self._models = [item for item in models if item.get("model") or item.get("name")]
+            self._models_at = time.monotonic()
+            return list(self._models)
+
+    def chat(self, body):
+        response = self._open("/api/chat", method="POST", body=body)
+        try:
+            return json.load(response)
+        finally:
+            response.close()
+
+    def chat_stream(self, body):
+        response = self._open("/api/chat", method="POST", body=body)
+
+        def chunks():
+            try:
+                for raw_line in response:
+                    line = raw_line.strip()
+                    if line:
+                        yield json.loads(line.decode("utf-8"))
+            finally:
+                response.close()
+
+        return chunks()
+
+
+def model_name(item):
+    return item.get("model") or item.get("name")
+
+
+def direct_alias(name):
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:48] or "model"
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:6]
+    return "claude-ollama-%s-%s" % (slug, digest)
+
+
+def anthropic_family_tier(name):
+    """Choose Claude Desktop's picker tier for an Ollama model.
+
+    This is UI routing metadata, not a claim that the model is made by Anthropic.
+    """
+    lowered = name.lower()
+    if any(marker in lowered for marker in ("397b", "675b", "120b", "pro", "ultra", "glm-5.2", "minimax-m3")):
+        return "opus"
+    if any(marker in lowered for marker in ("20b", "30b", "nano", "flash")):
+        return "haiku"
+    return "sonnet"
+
+
+class ModelRegistry:
+    """Expose Claude-looking aliases while retaining access to every cloud model."""
+
+    def __init__(self, client, config):
+        self.client = client
+        self.config = config
+        self._aliases = {}
+
+    def _build(self, force=False):
+        upstream = self.client.list_models(force=force)
+        available = {model_name(item): item for item in upstream}
+        aliases = {}
+
+        for alias, target in self.config.route_overrides.items():
+            if target in available:
+                aliases[alias] = target
+            else:
+                LOG.warning("Configured route %s -> %s is not available", alias, target)
+
+        for name in available:
+            aliases[direct_alias(name)] = name
+
+        self._aliases = aliases
+        return upstream, aliases
+
+    def resolve(self, requested):
+        upstream, aliases = self._build()
+        available = {model_name(item) for item in upstream}
+        if requested in aliases:
+            return aliases[requested]
+        if requested in available:
+            return requested
+        upstream, aliases = self._build(force=True)
+        available = {model_name(item) for item in upstream}
+        if requested in aliases:
+            return aliases[requested]
+        if requested in available:
+            return requested
+        raise GatewayError(
+            HTTPStatus.BAD_REQUEST,
+            "Unknown model '%s'. Call GET /v1/models for available aliases." % requested,
+            "invalid_request_error",
+        )
+
+    def list_for_anthropic(self, force=False):
+        upstream, aliases = self._build(force=force)
+        metadata = {model_name(item): item for item in upstream}
+        records = []
+        route_labels = {
+            "claude-sonnet-4-6": "Sonnet route",
+            "claude-opus-4-8": "Opus route",
+            "claude-haiku-4-5-20251001": "Haiku route",
+        }
+        ordered_aliases = list(self.config.route_overrides) + sorted(
+            alias for alias in aliases if alias not in self.config.route_overrides
+        )
+        for alias in ordered_aliases:
+            target = aliases.get(alias)
+            if not target:
+                continue
+            item = metadata.get(target, {})
+            label = route_labels.get(alias, "direct")
+            records.append(
+                {
+                    "id": alias,
+                    "display_name": "Ollama: %s (%s)" % (target, label),
+                    "created_at": item.get("modified_at", "2026-01-01T00:00:00Z"),
+                    "type": "model",
+                    "anthropic_family_tier": (
+                        alias.split("-")[1]
+                        if alias in self.config.route_overrides
+                        else anthropic_family_tier(target)
+                    ),
+                    "is_family_default": alias in self.config.route_overrides,
+                }
+            )
+        return records
+
+
+def flatten_text(content):
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (int, float, bool)):
+        return str(content)
+    if isinstance(content, dict):
+        if content.get("type") == "text":
+            return str(content.get("text", ""))
+        return json.dumps(content, ensure_ascii=False)
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+            elif isinstance(block, dict) and block.get("type") == "image":
+                parts.append("[image returned by tool]")
+            elif block is not None:
+                parts.append(json.dumps(block, ensure_ascii=False))
+        return "\n".join(part for part in parts if part)
+    return str(content)
+
+
+def system_text(system):
+    if isinstance(system, str):
+        return system
+    if isinstance(system, list):
+        return "\n\n".join(
+            str(block.get("text", ""))
+            for block in system
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
+def translate_messages(messages):
+    translated = []
+    tool_names = {}
+
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content", "")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        if not isinstance(blocks, list):
+            raise GatewayError(HTTPStatus.BAD_REQUEST, "Message content must be a string or list.", "invalid_request_error")
+
+        if role in ("system", "developer"):
+            translated.append({"role": "system", "content": flatten_text(blocks)})
+            continue
+
+        if role in ("tool", "function"):
+            outgoing = {"role": "tool", "content": flatten_text(blocks)}
+            tool_name = message.get("name") or message.get("tool_name")
+            if tool_name:
+                outgoing["tool_name"] = tool_name
+            translated.append(outgoing)
+            continue
+
+        if role in ("assistant", "ai"):
+            texts = []
+            thinking = []
+            calls = []
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                kind = block.get("type")
+                if kind == "text":
+                    texts.append(str(block.get("text", "")))
+                elif kind in ("thinking", "redacted_thinking"):
+                    if block.get("thinking"):
+                        thinking.append(str(block["thinking"]))
+                elif kind == "tool_use":
+                    tool_id = block.get("id")
+                    name = block.get("name")
+                    if tool_id and name:
+                        tool_names[tool_id] = name
+                    calls.append(
+                        {
+                            "function": {
+                                "name": name,
+                                "arguments": block.get("input", {}),
+                            }
+                        }
+                    )
+            outgoing = {"role": "assistant", "content": "\n".join(texts)}
+            if thinking:
+                outgoing["thinking"] = "\n".join(thinking)
+            if calls:
+                outgoing["tool_calls"] = calls
+            translated.append(outgoing)
+            continue
+
+        if role not in ("user", "human"):
+            LOG.warning("Unsupported message role: %r", role)
+            raise GatewayError(
+                HTTPStatus.BAD_REQUEST,
+                "Unsupported message role '%s'." % role,
+                "invalid_request_error",
+            )
+
+        texts = []
+        images = []
+        tool_messages = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                texts.append(str(block.get("text", "")))
+            elif kind == "image":
+                source = block.get("source", {})
+                if source.get("type") != "base64" or not source.get("data"):
+                    raise GatewayError(
+                        HTTPStatus.BAD_REQUEST,
+                        "Only base64 image inputs are supported by this gateway.",
+                        "invalid_request_error",
+                    )
+                images.append(source["data"])
+            elif kind == "tool_result":
+                tool_id = block.get("tool_use_id", "")
+                result = flatten_text(block.get("content"))
+                if block.get("is_error"):
+                    result = "Tool error: " + result
+                tool_message = {"role": "tool", "content": result}
+                if tool_id in tool_names:
+                    tool_message["tool_name"] = tool_names[tool_id]
+                tool_messages.append(tool_message)
+            elif kind in ("document", "search_result"):
+                texts.append(flatten_text(block))
+
+        translated.extend(tool_messages)
+        if texts or images or not tool_messages:
+            outgoing = {"role": "user", "content": "\n".join(texts)}
+            if images:
+                outgoing["images"] = images
+            translated.append(outgoing)
+
+    return translated
+
+
+def translate_tools(tools, tool_choice):
+    translated = []
+    requested_name = None
+    if isinstance(tool_choice, dict):
+        if tool_choice.get("type") == "none":
+            return []
+        if tool_choice.get("type") == "tool":
+            requested_name = tool_choice.get("name")
+
+    for tool in tools or []:
+        if tool.get("type") not in (None, "custom"):
+            continue
+        name = tool.get("name")
+        if not name or (requested_name and name != requested_name):
+            continue
+        translated.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": tool.get("description", ""),
+                    "parameters": tool.get("input_schema", {"type": "object", "properties": {}}),
+                },
+            }
+        )
+    return translated
+
+
+def to_ollama_request(payload, registry):
+    requested_model = payload.get("model")
+    if not requested_model:
+        raise GatewayError(HTTPStatus.BAD_REQUEST, "model is required", "invalid_request_error")
+    messages = translate_messages(payload.get("messages", []))
+    system = system_text(payload.get("system"))
+    if system:
+        messages.insert(0, {"role": "system", "content": system})
+
+    body = {
+        "model": registry.resolve(requested_model),
+        "messages": messages,
+        "stream": bool(payload.get("stream", False)),
+    }
+    tools = translate_tools(payload.get("tools"), payload.get("tool_choice"))
+    if tools:
+        body["tools"] = tools
+
+    options = {}
+    if payload.get("max_tokens") is not None:
+        options["num_predict"] = int(payload["max_tokens"])
+    for name in ("temperature", "top_p", "top_k"):
+        if payload.get(name) is not None:
+            options[name] = payload[name]
+    if payload.get("stop_sequences"):
+        options["stop"] = payload["stop_sequences"]
+    if options:
+        body["options"] = options
+
+    output_format = payload.get("output_config", {}).get("format")
+    if isinstance(output_format, dict):
+        if output_format.get("type") == "json_schema" and output_format.get("schema"):
+            body["format"] = output_format["schema"]
+        elif output_format.get("type") == "json_object":
+            body["format"] = "json"
+    return body
+
+
+def parse_arguments(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {"value": parsed}
+        except ValueError:
+            return {"value": value}
+    return {}
+
+
+def tool_content_blocks(tool_calls):
+    blocks = []
+    for call in tool_calls or []:
+        function = call.get("function", {})
+        blocks.append(
+            {
+                "type": "tool_use",
+                "id": "toolu_" + uuid.uuid4().hex,
+                "name": function.get("name", "unknown_tool"),
+                "input": parse_arguments(function.get("arguments", {})),
+            }
+        )
+    return blocks
+
+
+def stop_reason(response, has_tools):
+    if has_tools:
+        return "tool_use"
+    reason = response.get("done_reason")
+    if reason in ("length", "max_tokens"):
+        return "max_tokens"
+    return "end_turn"
+
+
+def anthropic_response(response, requested_model):
+    message = response.get("message", {})
+    content = []
+    text = message.get("content") or ""
+    if text:
+        content.append({"type": "text", "text": text})
+    tools = tool_content_blocks(message.get("tool_calls"))
+    content.extend(tools)
+    if not content:
+        content.append({"type": "text", "text": ""})
+    return {
+        "id": "msg_" + uuid.uuid4().hex,
+        "type": "message",
+        "role": "assistant",
+        "model": requested_model,
+        "content": content,
+        "stop_reason": stop_reason(response, bool(tools)),
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": int(response.get("prompt_eval_count") or 0),
+            "output_tokens": int(response.get("eval_count") or 0),
+        },
+    }
+
+
+class GatewayApp:
+    def __init__(self, config, client=None):
+        self.config = config
+        self.client = client or OllamaClient(config)
+        self.registry = ModelRegistry(self.client, config)
+
+
+class GatewayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "OllamaClaudeGateway/1.0"
+    app = None
+
+    def log_request(self, code="-", size="-"):
+        # Never log headers, bodies, query values, or malformed request lines.
+        path = urlparse(getattr(self, "path", "")).path[:200]
+        LOG.info("%s %s %s -> %s", self.client_address[0], getattr(self, "command", "?"), path, code)
+
+    def log_error(self, _fmt, *_args):
+        LOG.warning("%s rejected a malformed HTTP request", self.client_address[0])
+
+    def log_message(self, _fmt, *_args):
+        pass
+
+    def _cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Expose-Headers", "request-id")
+
+    def _json(self, status, payload, request_id=None):
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(int(status))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("request-id", request_id or "req_" + uuid.uuid4().hex)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def _error(self, error):
+        # Authentication may be rejected before a POST body is consumed. Closing
+        # prevents those bytes from being parsed as a second HTTP request.
+        self.close_connection = True
+        self._json(
+            error.status,
+            {"type": "error", "error": {"type": error.error_type, "message": error.message}},
+        )
+
+    def _authorized(self):
+        expected = self.app.config.gateway_api_key
+        bearer = self.headers.get("Authorization", "")
+        if bearer.lower().startswith("bearer "):
+            candidate = bearer[7:].strip()
+        else:
+            candidate = self.headers.get("x-api-key", "").strip()
+        return bool(candidate) and hmac.compare_digest(candidate, expected)
+
+    def _require_auth(self):
+        if not self._authorized():
+            raise GatewayError(HTTPStatus.UNAUTHORIZED, "Invalid gateway API key.", "authentication_error")
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise GatewayError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length.", "invalid_request_error") from exc
+        if length <= 0:
+            raise GatewayError(HTTPStatus.BAD_REQUEST, "A JSON request body is required.", "invalid_request_error")
+        if length > MAX_BODY_BYTES:
+            raise GatewayError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large.", "invalid_request_error")
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise GatewayError(HTTPStatus.BAD_REQUEST, "Request body must be valid JSON.", "invalid_request_error") from exc
+
+    def do_OPTIONS(self):
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Content-Length", "0")
+        self._cors_headers()
+        self.end_headers()
+
+    def do_HEAD(self):
+        if urlparse(self.path).path not in ("/", "/health"):
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Length", "0")
+        self._cors_headers()
+        self.end_headers()
+
+    def do_GET(self):
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        try:
+            if path in ("/", "/health"):
+                self._json(
+                    HTTPStatus.OK,
+                    {"status": "ok", "service": "ollama-claude-desktop-gateway", "version": "1.0"},
+                )
+                return
+            self._require_auth()
+            if path == "/v1/models":
+                query = parse_qs(urlparse(self.path).query)
+                try:
+                    limit = max(1, min(1000, int(query.get("limit", [1000])[0])))
+                except ValueError:
+                    limit = 1000
+                models = self.app.registry.list_for_anthropic()[:limit]
+                self._json(
+                    HTTPStatus.OK,
+                    {
+                        "data": models,
+                        "has_more": False,
+                        "first_id": models[0]["id"] if models else None,
+                        "last_id": models[-1]["id"] if models else None,
+                    },
+                )
+                return
+            if path.startswith("/v1/models/"):
+                model_id = path[len("/v1/models/") :]
+                models = self.app.registry.list_for_anthropic()
+                found = next((item for item in models if item["id"] == model_id), None)
+                if not found:
+                    raise GatewayError(HTTPStatus.NOT_FOUND, "Model not found.", "not_found_error")
+                self._json(HTTPStatus.OK, found)
+                return
+            raise GatewayError(HTTPStatus.NOT_FOUND, "Endpoint not found.", "not_found_error")
+        except GatewayError as exc:
+            self._error(exc)
+        except Exception:
+            LOG.exception("Unhandled GET failure")
+            self._error(GatewayError(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal gateway error."))
+
+    def do_POST(self):
+        path = urlparse(self.path).path.rstrip("/")
+        request_id = "req_" + uuid.uuid4().hex
+        try:
+            self._require_auth()
+            payload = self._read_json()
+            if path == "/v1/messages/count_tokens":
+                text = system_text(payload.get("system"))
+                for message in payload.get("messages", []):
+                    text += "\n" + flatten_text(message.get("content"))
+                self._json(HTTPStatus.OK, {"input_tokens": max(1, (len(text) + 3) // 4)}, request_id)
+                return
+            if path != "/v1/messages":
+                raise GatewayError(HTTPStatus.NOT_FOUND, "Endpoint not found.", "not_found_error")
+
+            upstream_body = to_ollama_request(payload, self.app.registry)
+            if payload.get("stream"):
+                chunks = self.app.client.chat_stream(upstream_body)
+                self._stream(chunks, payload["model"], request_id)
+            else:
+                response = self.app.client.chat(upstream_body)
+                self._json(HTTPStatus.OK, anthropic_response(response, payload["model"]), request_id)
+        except GatewayError as exc:
+            self._error(exc)
+        except BrokenPipeError:
+            LOG.info("Client disconnected from request %s", request_id)
+        except Exception:
+            LOG.exception("Unhandled POST failure for request %s", request_id)
+            try:
+                self._error(GatewayError(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal gateway error."))
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _sse(self, event, payload):
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        self.wfile.write(("event: %s\ndata: %s\n\n" % (event, data)).encode("utf-8"))
+        self.wfile.flush()
+
+    def _stream(self, chunks, requested_model, request_id):
+        message_id = "msg_" + uuid.uuid4().hex
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("request-id", request_id)
+        self._cors_headers()
+        self.end_headers()
+        self.close_connection = True
+
+        self._sse(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": message_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": requested_model,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            },
+        )
+
+        block_index = 0
+        text_open = False
+        had_block = False
+        used_tool = False
+        final_chunk = {}
+        try:
+            for chunk in chunks:
+                final_chunk = chunk
+                message = chunk.get("message", {})
+                text = message.get("content") or ""
+                if text:
+                    if not text_open:
+                        self._sse(
+                            "content_block_start",
+                            {"type": "content_block_start", "index": block_index, "content_block": {"type": "text", "text": ""}},
+                        )
+                        text_open = True
+                        had_block = True
+                    self._sse(
+                        "content_block_delta",
+                        {"type": "content_block_delta", "index": block_index, "delta": {"type": "text_delta", "text": text}},
+                    )
+                elif message.get("thinking"):
+                    # Keep Claude's SSE connection active without exposing private
+                    # reasoning traces that Ollama returns separately from content.
+                    self._sse("ping", {"type": "ping"})
+
+                calls = message.get("tool_calls") or []
+                if calls:
+                    if text_open:
+                        self._sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                        block_index += 1
+                        text_open = False
+                    for call in calls:
+                        function = call.get("function", {})
+                        tool_id = "toolu_" + uuid.uuid4().hex
+                        self._sse(
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": block_index,
+                                "content_block": {"type": "tool_use", "id": tool_id, "name": function.get("name", "unknown_tool"), "input": {}},
+                            },
+                        )
+                        arguments = json.dumps(parse_arguments(function.get("arguments", {})), ensure_ascii=False, separators=(",", ":"))
+                        self._sse(
+                            "content_block_delta",
+                            {"type": "content_block_delta", "index": block_index, "delta": {"type": "input_json_delta", "partial_json": arguments}},
+                        )
+                        self._sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                        block_index += 1
+                        had_block = True
+                        used_tool = True
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception:
+            LOG.exception("Ollama stream failed for request %s", request_id)
+            self._sse(
+                "error",
+                {"type": "error", "error": {"type": "upstream_api_error", "message": "Ollama stream ended unexpectedly."}},
+            )
+            return
+
+        if text_open:
+            self._sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
+        elif not had_block:
+            self._sse(
+                "content_block_start",
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            )
+            self._sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+
+        self._sse(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason(final_chunk, used_tool), "stop_sequence": None},
+                "usage": {"output_tokens": int(final_chunk.get("eval_count") or 0)},
+            },
+        )
+        self._sse("message_stop", {"type": "message_stop"})
+
+
+def make_handler(app):
+    class BoundGatewayHandler(GatewayHandler):
+        pass
+
+    BoundGatewayHandler.app = app
+    return BoundGatewayHandler
+
+
+def main():
+    logging.basicConfig(
+        level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    try:
+        config = Config()
+        app = GatewayApp(config)
+        models = app.registry.list_for_anthropic(force=True)
+        server = ThreadingHTTPServer((config.host, config.port), make_handler(app))
+    except GatewayError as exc:
+        LOG.error(exc.message)
+        return 1
+    except OSError as exc:
+        LOG.error("Could not start gateway: %s", exc)
+        return 1
+
+    def stop_server(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, stop_server)
+    signal.signal(signal.SIGTERM, stop_server)
+    LOG.info("Gateway listening on http://%s:%s", config.host, config.port)
+    LOG.info("Discovered %s Claude-compatible Ollama routes", len(models))
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        LOG.info("Gateway stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

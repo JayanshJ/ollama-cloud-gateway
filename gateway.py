@@ -163,6 +163,21 @@ class KeyPool:
                 return self.keys[self.active_index]
             return None
 
+    def acquire(self):
+        """Atomically return (index, key) for the active key, or (None, None).
+
+        Capturing the index under the lock lets callers mark exactly the key
+        they used, even if another thread advances active_index before they
+        finish using it.
+        """
+        with self._lock:
+            if not self.state:
+                return None, None
+            index = self.active_index
+            if self.state[index]["status"] == "active":
+                return index, self.keys[index]
+            return None, None
+
     def mark_exhausted(self, index, error):
         with self._lock:
             if not (0 <= index < len(self.state)):
@@ -722,14 +737,14 @@ class GatewayApp:
         self.pool.revive_expired()
         attempts = 0
         while attempts < self.pool.size():
-            key = self.pool.current()
+            index, key = self.pool.acquire()
             if key is None:
                 break
             try:
                 return fn(key)
             except GatewayError as exc:
                 if is_exhausted(exc, self.config):
-                    self.pool.mark_exhausted(self.pool.active_index, (exc.status, exc.message))
+                    self.pool.mark_exhausted(index, (exc.status, exc.message))
                     if not self.pool.advance():
                         break
                     attempts += 1

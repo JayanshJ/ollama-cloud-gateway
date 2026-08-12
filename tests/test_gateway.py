@@ -437,6 +437,37 @@ class KeyRotationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
 
+    def test_mark_exhausted_uses_captured_index_not_stale_active_index(self):
+        # Two keys; force the active key to be exhausted and verify mark_exhausted
+        # targets the index that was acquired, by checking the OTHER key stays active.
+        behaviors = {"ollama-aaa": ("exhausted", 402, "quota exceeded")}
+        app = RotationAppMixin.make_app(behaviors, ["ollama-aaa", "ollama-bbb"])
+        # Exhaust aaa via a real request; bbb must remain active and be used next.
+        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_handler(app))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("POST", "/v1/messages",
+                         json.dumps({"model": "claude-sonnet-4-6", "max_tokens": 8,
+                                     "messages": [{"role": "user", "content": "hi"}]}),
+                         {"Authorization": "Bearer test-gateway-key", "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            # aaa exhausted -> rotated to bbb (ok default) -> 200
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(app._fake_client.calls, ["ollama-aaa", "ollama-bbb"])
+            snap = app.pool.snapshot()
+            self.assertEqual(snap["keys"][0]["status"], "exhausted")
+            self.assertEqual(snap["keys"][1]["status"], "active")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            os.unlink(app._keys_path)
+
 
 if __name__ == "__main__":
     unittest.main()

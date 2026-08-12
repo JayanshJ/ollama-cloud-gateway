@@ -67,24 +67,156 @@ class Config:
         self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "https://ollama.com").rstrip("/")
         self.request_timeout = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "600"))
         self.model_cache_seconds = int(os.getenv("MODEL_CACHE_SECONDS", "300"))
+        self.keys_file = os.getenv(
+            "OLLAMA_KEYS_FILE", os.path.expanduser("~/.ollama-gateway/keys.txt")
+        )
+        self.exhausted_statuses = {
+            int(s.strip())
+            for s in os.getenv("EXHAUSTED_STATUS", "402,429").split(",")
+            if s.strip()
+        }
+        self.exhausted_patterns = [
+            p.strip().lower()
+            for p in os.getenv(
+                "EXHAUSTED_BODY_PATTERNS", "quota,limit,usage,insufficient,exhausted"
+            ).split(",")
+            if p.strip()
+        ]
+        self.key_cooldown_seconds = int(os.getenv("KEY_COOLDOWN_SECONDS", "3600"))
         self.route_overrides = {
             "claude-sonnet-4-6": os.getenv("OLLAMA_SONNET_MODEL", "kimi-k2.7-code"),
             "claude-opus-4-8": os.getenv("OLLAMA_OPUS_MODEL", "deepseek-v4-pro"),
             "claude-haiku-4-5-20251001": os.getenv("OLLAMA_HAIKU_MODEL", "gpt-oss:20b"),
         }
 
-        if not self.ollama_api_key:
-            raise GatewayError(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "OLLAMA_API_KEY is missing. Add it to .env before starting the gateway.",
-                "configuration_error",
-            )
         if not self.gateway_api_key:
             raise GatewayError(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 "GATEWAY_API_KEY must not be empty.",
                 "configuration_error",
             )
+
+
+class KeyPool:
+    """A rotating pool of Ollama Cloud API keys.
+
+    The active key is used for new requests. When the gateway detects a
+    usage-exhausted upstream response it marks the active key exhausted and
+    advances. Exhausted keys revive after KEY_COOLDOWN_SECONDS. Key text is
+    never exposed through snapshot(); only per-index state is.
+    """
+
+    def __init__(self, config):
+        self.config = config
+        self.keys = self._load()
+        self.active_index = 0
+        self.state = [
+            {"status": "active", "exhausted_at": None, "last_error": None}
+            for _ in self.keys
+        ]
+        self._lock = threading.Lock()
+        if not self.keys:
+            raise GatewayError(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "No Ollama API keys configured. Add one per line to OLLAMA_KEYS_FILE "
+                "(default ~/.ollama-gateway/keys.txt) or set OLLAMA_API_KEY.",
+                "configuration_error",
+            )
+
+    def _load(self):
+        keys = []
+        path = self.config.keys_file
+        if path and os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as handle:
+                for raw in handle:
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    keys.append(line)
+        if not keys and self.config.ollama_api_key:
+            keys = [self.config.ollama_api_key]
+        return keys
+
+    def size(self):
+        return len(self.keys)
+
+    def revive_expired(self):
+        with self._lock:
+            cooldown = self.config.key_cooldown_seconds
+            now = time.monotonic()
+            for record in self.state:
+                if record["status"] == "exhausted" and record["exhausted_at"] is not None:
+                    if cooldown <= 0 or now - record["exhausted_at"] >= cooldown:
+                        record["status"] = "active"
+                        record["exhausted_at"] = None
+                        record["last_error"] = None
+
+    def current(self):
+        with self._lock:
+            if not self.state:
+                return None
+            record = self.state[self.active_index]
+            if record["status"] == "active":
+                return self.keys[self.active_index]
+            return None
+
+    def mark_exhausted(self, index, error):
+        with self._lock:
+            if not (0 <= index < len(self.state)):
+                return
+            self.state[index] = {
+                "status": "exhausted",
+                "exhausted_at": time.monotonic(),
+                "last_error": {"status": error[0], "snippet": (error[1] or "")[:200]},
+            }
+
+    def advance(self):
+        """Move active_index to the next active key. Returns False if all exhausted."""
+        with self._lock:
+            n = len(self.state)
+            for offset in range(1, n + 1):
+                candidate = (self.active_index + offset) % n
+                if self.state[candidate]["status"] == "active":
+                    self.active_index = candidate
+                    return True
+            return False
+
+    def all_exhausted(self):
+        with self._lock:
+            return all(record["status"] != "active" for record in self.state)
+
+    def snapshot(self):
+        with self._lock:
+            cooldown = self.config.key_cooldown_seconds
+            out = []
+            for index, record in enumerate(self.state):
+                cooldown_until = None
+                if record["status"] == "exhausted" and record["exhausted_at"] is not None and cooldown > 0:
+                    cooldown_until = record["exhausted_at"] + cooldown
+                out.append(
+                    {
+                        "index": index,
+                        "status": record["status"],
+                        "active": index == self.active_index,
+                        "exhausted_at": record["exhausted_at"],
+                        "cooldown_until": cooldown_until,
+                        "last_error": record["last_error"],
+                    }
+                )
+            return out
+
+    def reload(self):
+        """Re-read the keys file and merge in any newly added keys."""
+        with self._lock:
+            new_keys = self._load()
+            existing = set(self.keys)
+            for key in new_keys:
+                if key not in existing:
+                    self.keys.append(key)
+                    self.state.append(
+                        {"status": "active", "exhausted_at": None, "last_error": None}
+                    )
+                    existing.add(key)
 
 
 def upstream_error(status, payload):

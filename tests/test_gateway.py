@@ -19,6 +19,10 @@ class TestConfig:
     ollama_base_url = "https://example.invalid"
     request_timeout = 1
     model_cache_seconds = 300
+    keys_file = ""  # KeyPool tests point this at a temp file per-test
+    exhausted_statuses = {402, 429}
+    exhausted_patterns = ["quota", "limit", "usage", "insufficient", "exhausted"]
+    key_cooldown_seconds = 3600
     route_overrides = {
         "claude-sonnet-4-6": "kimi-k2.7-code",
         "claude-opus-4-8": "deepseek-v4-pro",
@@ -199,6 +203,82 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(response["stop_reason"], "tool_use")
         self.assertEqual(response["content"][0]["type"], "tool_use")
         self.assertEqual(response["content"][0]["input"], {"city": "Berlin"})
+
+
+import tempfile
+
+
+class KeyPoolTests(unittest.TestCase):
+    def _pool_from(self, keys_lines, cooldown=3600, fallback_key=""):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "w") as handle:
+            handle.write(keys_lines)
+        cfg = gateway.Config.__new__(gateway.Config)
+        cfg.keys_file = path
+        cfg.ollama_api_key = fallback_key
+        cfg.key_cooldown_seconds = cooldown
+        try:
+            return gateway.KeyPool(cfg), path
+        finally:
+            pass
+
+    def test_loads_keys_one_per_line_ignoring_comments_and_blanks(self):
+        pool, path = self._pool_from("# comment\nollama-aaa\n\n  ollama-bbb \n")
+        self.assertEqual(pool.keys, ["ollama-aaa", "ollama-bbb"])
+        os.unlink(path)
+
+    def test_falls_back_to_env_key_when_file_absent(self):
+        cfg = gateway.Config.__new__(gateway.Config)
+        cfg.keys_file = "/does/not/exist"
+        cfg.ollama_api_key = "ollama-env"
+        cfg.key_cooldown_seconds = 3600
+        pool = gateway.KeyPool(cfg)
+        self.assertEqual(pool.keys, ["ollama-env"])
+
+    def test_raises_when_no_keys_configured(self):
+        cfg = gateway.Config.__new__(gateway.Config)
+        cfg.keys_file = "/does/not/exist"
+        cfg.ollama_api_key = ""
+        cfg.key_cooldown_seconds = 3600
+        with self.assertRaises(gateway.GatewayError):
+            gateway.KeyPool(cfg)
+
+    def test_current_returns_active_key_and_advances_on_exhaustion(self):
+        pool, path = self._pool_from("ollama-aaa\nollama-bbb\n")
+        self.assertEqual(pool.current(), "ollama-aaa")
+        pool.mark_exhausted(0, (402, "quota exceeded"))
+        self.assertIsNone(pool.current())
+        self.assertTrue(pool.advance())
+        self.assertEqual(pool.current(), "ollama-bbb")
+        os.unlink(path)
+
+    def test_all_exhausted_when_no_active_key(self):
+        pool, path = self._pool_from("ollama-aaa\nollama-bbb\n")
+        pool.mark_exhausted(0, (402, "quota"))
+        pool.mark_exhausted(1, (402, "quota"))
+        self.assertFalse(pool.advance())
+        self.assertTrue(pool.all_exhausted())
+        os.unlink(path)
+
+    def test_revive_expired_resets_key_past_cooldown(self):
+        pool, path = self._pool_from("ollama-aaa\n", cooldown=0)
+        pool.mark_exhausted(0, (402, "quota"))
+        # cooldown 0 -> already past cooldown -> revive
+        pool.revive_expired()
+        self.assertEqual(pool.current(), "ollama-aaa")
+        os.unlink(path)
+
+    def test_snapshot_never_exposes_key_text(self):
+        pool, path = self._pool_from("ollama-aaa\nollama-bbb\n")
+        pool.mark_exhausted(0, (402, "quota exceeded"))
+        snap = pool.snapshot()
+        self.assertEqual(len(snap), 2)
+        self.assertEqual(snap[0]["status"], "exhausted")
+        self.assertEqual(snap[1]["status"], "active")
+        blob = json.dumps(snap)
+        self.assertNotIn("ollama-aaa", blob)
+        self.assertNotIn("ollama-bbb", blob)
+        os.unlink(path)
 
 
 if __name__ == "__main__":

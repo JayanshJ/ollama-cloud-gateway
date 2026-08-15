@@ -34,8 +34,8 @@
 ```
 statusbar/
   StatusState.swift          # PURE: types + deriveState/transitions/parseEnv/buildKeysURL/formatCooldown (no AppKit)
-  StatusStateTests.swift     # test harness main(): asserts on the pure functions
-  ollama-status-bar.swift    # AppKit app main(): poll, render menu bar, notify
+  StatusStateTests.swift     # test harness (@main struct): asserts on the pure functions
+  main.swift                 # AppKit app entry point (top-level code): poll, render, notify
   build.sh                   # builds app binary + test binary, runs tests
   ollama-status-bar          # built binary (git-ignored)
   statusbar-test             # built test binary (git-ignored)
@@ -43,10 +43,10 @@ statusbar/
 ```
 
 Compile units (no SwiftPM):
-- App:   `swiftc -O StatusState.swift ollama-status-bar.swift -o ollama-status-bar`
+- App:   `swiftc -O StatusState.swift main.swift -o ollama-status-bar`  (top-level code is only allowed in a file literally named `main.swift` under multi-file `swiftc`; the app source is therefore `main.swift`, not `ollama-status-bar.swift`)
 - Tests: `swiftc StatusState.swift StatusStateTests.swift -o statusbar-test && ./statusbar-test`
 
-`StatusState.swift` has only declarations (no top-level code), so it links cleanly into both.
+`StatusState.swift` has only declarations (no top-level code), so it links cleanly into both. `StatusStateTests.swift` uses `@main struct TestRunner { static func main() }` for its executable statements (top-level executable code is illegal in a non-`main.swift` file).
 
 ---
 
@@ -430,17 +430,17 @@ git commit -m "feat(statusbar): parseEnv, buildKeysURL, transitions with tests"
 ### Task 3: The AppKit menu bar app
 
 **Files:**
-- Create: `statusbar/ollama-status-bar.swift`
+- Create: `statusbar/main.swift`  (MUST be named `main.swift` — top-level code is only allowed in a file literally named `main.swift` under multi-file `swiftc`; any other name fails with "expressions are not allowed at the top level")
 
 **Interfaces:**
 - Consumes: `deriveState`, `transitions`, `parseEnv`, `buildKeysURL`, `PollResult`, `KeysResponse`, `StatusState`, `Edge`, `Level` (all from Task 1/2).
 - Produces: the runnable `ollama-status-bar` binary (via `build.sh` in Task 4).
 
-This task has no unit tests (it is AppKit + network + osascript glue). Its correctness is verified manually in Task 4. The pure logic it depends on is already tested.
+This task has no unit tests (it is AppKit + network + osascript glue). Its correctness is verified by compilation here and manually in Task 4. The pure logic it depends on is already tested.
 
 - [ ] **Step 1: Write the app**
 
-Create `statusbar/ollama-status-bar.swift`:
+Create `statusbar/main.swift` with this code (verified to compile cleanly with `swiftc -O StatusState.swift main.swift -o ollama-status-bar` on this machine):
 
 ```swift
 import AppKit
@@ -463,9 +463,10 @@ var prevActiveIndex: Int? = nil
 // ---- menu bar item ----
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)  // no Dock icon
-let statusItem = NSStatusBar.system().statusItem(withLength: NSStatusItem.variableLength)
+let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 let menu = NSMenu()
-menu.delegate = MenuController()
+let menuController = MenuController()  // strong ref — NSMenu.delegate is weak
+menu.delegate = menuController
 
 // ---- notifications via osascript ----
 func postNotification(_ title: String, _ message: String) {
@@ -549,7 +550,7 @@ final class MenuController: NSObject, NSMenuDelegate {
                                     action: nil, keyEquivalent: ""))
         }
         menu.addItem(.separator())
-        let restart = NSMenuItem(title: "Restart gateway", action: #selector(restartGateway),
+        let restart = NSMenuItem(title: "Restart gateway", action: #selector(AppActions.restartGateway),
                                   keyEquivalent: "")
         restart.target = AppActions.shared
         menu.addItem(restart)
@@ -570,6 +571,7 @@ final class AppActions: NSObject {
 }
 
 statusItem.menu = menu
+statusItem.button?.title = cached.glyph
 
 // ---- run: poll now, then every 5s ----
 poll()
@@ -579,14 +581,14 @@ app.run()
 
 - [ ] **Step 2: Verify it compiles**
 
-Run: `cd statusbar && swiftc -O StatusState.swift ollama-status-bar.swift -o ollama-status-bar`
-Expected: no errors, produces `ollama-status-bar` binary. (Do not launch it yet — Task 4 launches it.)
+Run: `cd statusbar && swiftc -O StatusState.swift main.swift -o ollama-status-bar`
+Expected: no errors, no warnings, produces the `ollama-status-bar` binary. (Do not launch it yet — Task 4 launches it.)
 
 - [ ] **Step 3: Commit**
 
 ```bash
 cd ~/Downloads/ollama-gateway-main
-git add statusbar/ollama-status-bar.swift
+git add statusbar/main.swift
 git commit -m "feat(statusbar): AppKit menu bar app (poll, render, notify)"
 ```
 
@@ -615,7 +617,7 @@ swiftc StatusState.swift StatusStateTests.swift -o statusbar-test
 ./statusbar-test
 
 echo ">> building release app"
-swiftc -O StatusState.swift ollama-status-bar.swift -o ollama-status-bar
+swiftc -O StatusState.swift main.swift -o ollama-status-bar
 chmod 755 ollama-status-bar
 
 echo ">> done: $(pwd)/ollama-status-bar"

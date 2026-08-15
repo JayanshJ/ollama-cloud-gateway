@@ -81,6 +81,50 @@ private func rowForKey(_ k: KeyInfo, now: Double) -> KeyRow {
     return KeyRow(label: label, detail: "active", isActive: k.active)
 }
 
+func parseEnv(_ text: String) -> [String: String] {
+    var out: [String: String] = [:]
+    for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        if line.isEmpty || line.hasPrefix("#") { continue }
+        guard let eq = line.firstIndex(of: "=") else { continue }
+        let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+        var v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+        if v.hasPrefix("\"") && v.hasSuffix("\"") && v.count >= 2 {
+            v = String(v.dropFirst().dropLast())
+        }
+        out[k] = v
+    }
+    return out
+}
+
+func buildKeysURL(host: String, port: String) -> URL {
+    URL(string: "http://\(host):\(port)/keys")!
+}
+
+enum Edge {
+    case down(String)
+    case recover(Int)
+    case failover(Int, Int)
+}
+
+func transitions(prevLevel: Level?, prevActiveIndex: Int?, cur: StatusState) -> [Edge] {
+    guard let prev = prevLevel else { return [] }  // first tick silent
+    var edges: [Edge] = []
+    if cur.level == .red && prev != .red {
+        let reason = cur.rows.first?.detail ?? ""
+        edges.append(.down(reason))
+        return edges
+    }
+    if cur.level != .red && prev == .red {
+        if let idx = cur.activeKeyIndex { edges.append(.recover(idx)) }
+    }
+    if cur.level != .red,
+       let p = prevActiveIndex, let c = cur.activeKeyIndex, p != c {
+        edges.append(.failover(p, c))
+    }
+    return edges
+}
+
 func deriveState(_ result: PollResult, now: Double) -> StatusState {
     switch result {
     case .down(let reason):

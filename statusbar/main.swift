@@ -153,12 +153,18 @@ final class KeyPanelView: NSView {
     init(data: KeyViewData, isFirst: Bool) {
         // Height: key name row + 2 bar rows + resets row. Sized to fit.
         let height: CGFloat = 86
-        let width: CGFloat = 280
+        let width: CGFloat = 340
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
         super.init(frame: frame)
         buildSubviews(data: data)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // Column layout (px). Right edge is width - rightMargin.
+    private let padX: CGFloat = 16
+    private let labelW: CGFloat = 120      // "Today (cap 13%)" fits
+    private let valueW: CGFloat = 34       // "100%" right-aligned
+    private let barGap: CGFloat = 10       // gap between label and bar, bar and value
 
     private func buildSubviews(data: KeyViewData) {
         let labelColor = data.isActive ? NSColor.controlAccentColor : NSColor.secondaryLabelColor
@@ -167,7 +173,7 @@ final class KeyPanelView: NSView {
         let name = NSTextField(labelWithString: "Key \(data.index + 1)")
         name.font = nameFont
         name.textColor = labelColor
-        name.frame = NSRect(x: 14, y: 62, width: 120, height: 18)
+        name.frame = NSRect(x: padX, y: 62, width: 140, height: 18)
         addSubview(name)
 
         let statusText: String
@@ -186,7 +192,7 @@ final class KeyPanelView: NSView {
         status.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         status.textColor = data.capped ? NSColor.systemOrange : NSColor.tertiaryLabelColor
         status.alignment = .right
-        status.frame = NSRect(x: 150, y: 62, width: 116, height: 18)
+        status.frame = NSRect(x: bounds.maxX - padX - 150, y: 62, width: 150, height: 18)
         addSubview(status)
 
         // Weekly usage bar
@@ -208,7 +214,7 @@ final class KeyPanelView: NSView {
             let resets = NSTextField(labelWithString: "Resets in \(dl)d")
             resets.font = NSFont.systemFont(ofSize: 11)
             resets.textColor = NSColor.tertiaryLabelColor
-            resets.frame = NSRect(x: 14, y: 2, width: 252, height: 14)
+            resets.frame = NSRect(x: padX, y: 2, width: bounds.width - 2 * padX, height: 14)
             addSubview(resets)
         }
     }
@@ -219,19 +225,22 @@ final class KeyPanelView: NSView {
         let lab = NSTextField(labelWithString: label)
         lab.font = NSFont.systemFont(ofSize: 11)
         lab.textColor = NSColor.secondaryLabelColor
-        lab.frame = NSRect(x: 14, y: y + 2, width: 96, height: 14)
+        lab.frame = NSRect(x: padX, y: y + 2, width: labelW, height: 14)
         addSubview(lab)
-
-        let bar = ProgressBarView(ratio: ratio, tint: tint)
-        bar.frame = NSRect(x: 114, y: y, width: 130, height: 12)
-        addSubview(bar)
 
         let val = NSTextField(labelWithString: valueText)
         val.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         val.textColor = NSColor.secondaryLabelColor
         val.alignment = .right
-        val.frame = NSRect(x: 246, y: y + 2, width: 20, height: 14)
+        val.frame = NSRect(x: bounds.maxX - padX - valueW, y: y + 2, width: valueW, height: 14)
         addSubview(val)
+
+        // Bar fills the space between the label and the value.
+        let barX = padX + labelW + barGap
+        let barRight = bounds.maxX - padX - valueW - barGap
+        let bar = ProgressBarView(ratio: ratio, tint: tint)
+        bar.frame = NSRect(x: barX, y: y, width: max(0, barRight - barX), height: 12)
+        addSubview(bar)
     }
 }
 

@@ -30,10 +30,11 @@ the key-rotation / usage-pacing layer on top.
   Ollama's `/api/usage` and routes new requests to the account with the most
   headroom, so load spreads across accounts instead of burning the first one.
 - **Dynamic daily cap** — paces each account across the week:
-  `daily_cap = clamp(remaining / (days_left + 1), 0.02, 0.5)`. Early in the
-  week this is ~14 %/day; as the reset approaches the cap rises so leftover
-  budget gets spent, and it tightens when an account is running low. A key
-  that exceeds its cap over a rolling 24 h is parked (`daily-capped`) until the
+  `daily_cap = clamp(remaining / days_left, 0.02, 0.5)`, where `days_left` is
+  rounded up to match Ollama's "N days remaining" display. Early in the week
+  this is ~14 %/day; as the reset approaches the cap rises so leftover budget
+  gets spent, and it tightens when an account is running low. A key that
+  exceeds its cap over a rolling 24 h is parked (`daily-capped`) until the
   oldest over-cap sample rolls out.
 - **Self-correcting reset anchor** — Ollama exposes no reset timestamp, so the
   per-key reset is seeded in `~/.ollama-gateway/resets.json` and then
@@ -252,17 +253,20 @@ For each key, on every request cycle the gateway:
    `GET https://ollama.com/api/usage` (Bearer-authed with that key; cached for
    `USAGE_POLL_SECONDS`).
 2. Computes `remaining = 1.0 - weekly.usage` and
-   `days_left = floor((reset_at - now) / 86400)`.
-3. Sets `daily_cap = clamp(remaining / (days_left + 1), DYNAMIC_CAP_MIN,
-   DYNAMIC_CAP_MAX)`. The `+1` absorbs the floor imprecision of whole-day
-   "days remaining" so the budget can't run out before the reset.
+   `days_left = ceil((reset_at - now) / 86400)` — rounded **up** to match
+   Ollama's "N days remaining" display (5 days 5 h shows as "6 days").
+3. Sets `daily_cap = clamp(remaining / days_left, DYNAMIC_CAP_MIN,
+   DYNAMIC_CAP_MAX)`. Ceil already absorbs the partial-day imprecision, so the
+   budget can't run out before the reset (the cap errs conservative: it
+   overestimates days, giving a slightly smaller per-day allowance).
 4. Tracks a rolling 24 h of usage samples; if the delta exceeds the cap, the
    key is `daily_capped` (skipped by routing) until the oldest over-cap sample
    rolls out.
 
-Worked example: `remaining = 0.90`, `days_left = 2` → `cap = 0.90 / 3 = 0.30`
-per day. Fresh week (`remaining ≈ 1.0`, `days_left = 6`) → `cap ≈ 0.143`,
-matching the fixed fallback. Final hours (`days_left = 0`) → `cap = remaining`,
+Worked example: `remaining = 0.90`, Ollama shows `days_left = 2` →
+`cap = 0.90 / 2 = 0.45` per day. Fresh week (`remaining ≈ 1.0`,
+`days_left = 7`) → `cap ≈ 0.143`, matching the fixed fallback. Final hours
+(`days_left = 1`, the minimum ceil value before reset) → `cap = remaining`,
 so leftover budget is spendable before reset.
 
 ## Known compatibility limits

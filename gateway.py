@@ -89,11 +89,12 @@ class Config:
         # over the rolling DAILY_USAGE_WINDOW_SECONDS is locked (skipped) until
         # the oldest sample in the window rolls out.
         # The daily cap is DYNAMIC per key: dynamic_cap = clamp(
-        #   remaining_weekly / (days_left + 1), DYNAMIC_CAP_MIN, DYNAMIC_CAP_MAX)
+        #   remaining_weekly / days_left, DYNAMIC_CAP_MIN, DYNAMIC_CAP_MAX)
         # where days_left comes from the per-key reset anchor in resets_file
-        # and remaining = 1.0 - weekly.usage. The "+1" absorbs the floor
-        # imprecision of whole-day "days remaining" so the budget can't run out
-        # before reset. If no reset anchor is configured for a key, the cap
+        # and remaining = 1.0 - weekly.usage. days_left is ceiled to match
+        # Ollama's "N days remaining" display (5d5h -> 6), which also absorbs
+        # the partial-day imprecision so the budget can't run out before
+        # reset. If no reset anchor is configured for a key, the cap
         # falls back to the fixed MAX_DAILY_USAGE_FRACTION.
         self.usage_poll_seconds = int(os.getenv("USAGE_POLL_SECONDS", "60"))
         self.daily_usage_window_seconds = int(
@@ -162,8 +163,10 @@ class ResetAnchor:
     """Per-key weekly-limit reset anchor, persisted to a JSON file.
 
     Each entry is an ISO-8601 UTC timestamp of that key's next weekly-limit
-    reset. The gateway uses ``days_left = floor((reset_at - now) / 86400)`` to
-    compute a dynamic daily cap. Ollama does not expose a reset timestamp, so
+    reset. The gateway uses ``days_left = ceil((reset_at - now) / 86400)`` to
+    compute a dynamic daily cap (ceil matches Ollama's "N days remaining"
+    display, which rounds partial days up). Ollama does not expose a reset
+    timestamp, so
     the anchor is seeded by the user and then **self-corrected** from observed
     usage behavior:
 
@@ -221,9 +224,12 @@ class ResetAnchor:
             pass  # never let a write failure break routing
 
     def days_left(self, index):
-        """Whole-day floor of time until this key's reset, or None if no anchor.
+        """Whole-day count of usage days until this key's reset, or None.
 
-        6 days 21 hours -> 6. None means "unknown" -> use the fixed fallback cap.
+        Rounds UP (ceil) so it matches Ollama's "N days remaining" display,
+        which counts any partial day as a full day of remaining usage
+        opportunity (5 days 5h -> 6). Returns 0 only once the reset has passed.
+        None means "no anchor" -> caller uses the fixed fallback cap.
         """
         with self._lock:
             anchor = self._anchors.get(index)
@@ -233,7 +239,8 @@ class ResetAnchor:
         remaining_seconds = anchor - now
         if remaining_seconds <= 0:
             return 0
-        return int(remaining_seconds // self.SECONDS_PER_DAY)
+        import math
+        return int(math.ceil(remaining_seconds / self.SECONDS_PER_DAY))
 
     def anchor_iso(self, index):
         with self._lock:
@@ -287,7 +294,7 @@ class KeyPool:
     A key whose weekly usage rose by more than its DYNAMIC daily cap over the
     rolling DAILY_USAGE_WINDOW_SECONDS is "daily-capped": it is skipped until
     the oldest sample in its window rolls out, pacing usage across the week.
-    The dynamic cap = clamp(remaining / (days_left + 1), MIN, MAX) per key,
+    The dynamic cap = clamp(remaining / days_left, MIN, MAX) per key,
     derived from the reset anchor (see ResetAnchor); if no anchor is set it
     falls back to MAX_DAILY_USAGE_FRACTION. Exhaustion failover (402/429 from
     Ollama) remains the last line of defense and is handled by
@@ -355,11 +362,15 @@ class KeyPool:
     def _dynamic_cap_for(self, index, weekly_usage):
         """Compute this key's current daily cap.
 
-        With a reset anchor: clamp(remaining / (days_left + 1), MIN, MAX) where
-        remaining = 1.0 - weekly_usage and days_left is the floored whole-day
-        count from ResetAnchor. The +1 absorbs the floor imprecision (6d21h
-        shows as "6") so the budget can't run out before reset. Without an
-        anchor (or unknown usage), fall back to MAX_DAILY_USAGE_FRACTION.
+        With a reset anchor: clamp(remaining / days_left, MIN, MAX) where
+        remaining = 1.0 - weekly_usage and days_left is the ceiled whole-day
+        count from ResetAnchor (matching Ollama's "N days remaining" display,
+        which rounds 5d5h up to 6). Ceil already absorbs the partial-day
+        imprecision, so the budget can't run out before reset and no +1 is
+        needed. Without an anchor (or unknown usage), fall back to
+        MAX_DAILY_USAGE_FRACTION. days_left is always >= 1 here (ResetAnchor
+        returns 0 only after the reset passes, at which point remaining is
+        spendable freely), so division is safe.
         """
         fallback = getattr(self.config, "max_daily_usage_fraction", 0.14)
         cap_min = getattr(self.config, "dynamic_cap_min", 0.02)
@@ -369,8 +380,12 @@ class KeyPool:
         days_left = self.reset_anchor.days_left(index)
         if days_left is None:
             return fallback
+        if days_left <= 0:
+            # Reset has passed: spend whatever remains until usage rolls off.
+            remaining = max(0.0, 1.0 - weekly_usage)
+            return max(cap_min, min(cap_max, remaining))
         remaining = max(0.0, 1.0 - weekly_usage)
-        cap = remaining / (days_left + 1)
+        cap = remaining / days_left
         return max(cap_min, min(cap_max, cap))
 
     def refresh_usage(self):

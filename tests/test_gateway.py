@@ -826,24 +826,24 @@ class DynamicCapTests(unittest.TestCase):
             os.unlink(pool._resets_path)
 
     def test_dynamic_cap_fresh_week_matches_fixed(self):
-        # remaining ~1.0, days_left=6 -> 1.0/7 ~ 0.143 ~ the fixed 0.14
+        # remaining ~1.0, days_left=6 (ceil of exactly 6 days) -> 1.0/6 ~ 0.167
         wall = [1786387200.0]  # arbitrary "now"
         reset_iso = _iso_days_ahead(wall[0], 6)
         pool = self._pool(["aaa"], {0: 0.0}, resets={0: reset_iso},
                           wall_clock=lambda: wall[0])
         pool.refresh_usage()
         cap = pool.dynamic_cap[0]
-        self.assertAlmostEqual(cap, 1.0 / 7, places=2)
+        self.assertAlmostEqual(cap, 1.0 / 6, places=2)
         self._cleanup(pool)
 
     def test_dynamic_cap_your_example_90pct_remaining_2_days(self):
-        # remaining 0.90, days_left=2 -> 0.90 / 3 = 0.30
+        # remaining 0.90, days_left=2 (Ollama shows "2 days") -> 0.90/2 = 0.45
         wall = [1786387200.0]
         reset_iso = _iso_days_ahead(wall[0], 2)
         pool = self._pool(["aaa"], {0: 0.10}, resets={0: reset_iso},
                           wall_clock=lambda: wall[0])
         pool.refresh_usage()
-        self.assertAlmostEqual(pool.dynamic_cap[0], 0.30, places=2)
+        self.assertAlmostEqual(pool.dynamic_cap[0], 0.45, places=2)
         self._cleanup(pool)
 
     def test_dynamic_cap_tightens_late_in_week_low_remaining(self):
@@ -959,8 +959,26 @@ class DynamicCapTests(unittest.TestCase):
         k = snap["keys"][0]
         self.assertEqual(k["days_left"], 6)
         self.assertAlmostEqual(k["remaining"], 0.80, places=2)
-        self.assertAlmostEqual(k["daily_cap"], 0.80 / 7, places=2)
+        self.assertAlmostEqual(k["daily_cap"], 0.80 / 6, places=2)
         self.assertEqual(k["reset_at"], reset_iso)
+        self._cleanup(pool)
+
+    def test_days_left_rounds_up_to_match_ollama(self):
+        # 5 days 5 hours until reset -> Ollama shows "6 days"; gateway must too.
+        # (Reproduces the real 2026-08-17 19:20 -> 2026-08-23 case: 5.19 days.)
+        wall = [1786387200.0]
+        reset_iso = _iso_days_ahead(wall[0], 5)  # exactly 5 days
+        # nudge the reset 5 hours forward so true time left = 5.21 days
+        import datetime as _dt
+        adjusted = _dt.datetime.utcfromtimestamp(
+            wall[0] + 5 * 86400 + 5 * 3600).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pool = self._pool(["aaa"], {0: 0.20}, resets={0: adjusted},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        snap = pool.snapshot()
+        # ceil(5.21) = 6 -> matches Ollama's "6 days", not floor's "5"
+        self.assertEqual(snap["keys"][0]["days_left"], 6)
+        self.assertAlmostEqual(snap["keys"][0]["daily_cap"], 0.80 / 6, places=2)
         self._cleanup(pool)
 
 

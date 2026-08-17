@@ -101,6 +101,8 @@ struct StatusState: Equatable {
     let headline: String
     let rows: [KeyRow]
     let activeKeyIndex: Int?
+    // Raw key info for the custom-view menu renderer (nil when down).
+    let keyInfos: [KeyInfo]?
 }
 
 enum PollResult {
@@ -140,6 +142,57 @@ private func rowForKey(_ k: KeyInfo, now: Double) -> KeyRow {
     // Active key: show weekly usage + a daily-cap progress bar.
     let detail = activeDetail(k)
     return KeyRow(label: label, detail: detail, isActive: k.active)
+}
+
+/// Structured per-key data for the custom-view menu renderer.
+/// Ratios are 0.0...1.0 (clamped); nil means "unknown / not available" so the
+/// renderer can hide that row (e.g. daysLeft is nil against an older gateway).
+struct KeyViewData: Equatable {
+    let index: Int
+    let isActive: Bool
+    let status: String             // "active" | "exhausted"
+    let weeklyPct: Int?            // 0...100 weekly usage
+    let daysLeft: Int?             // floored days to reset
+    let dailyCapPct: Int?          // daily cap as % of weekly limit, 0...100
+    let todayPct: Int?             // today's usage as % of daily cap, 0...100
+    let todayRatio: Double?        // 0...1, for the drawn bar
+    let capped: Bool
+    let errorText: String?         // non-nil if the key has an error to show
+    let cooldownSec: Int?          // seconds of cooldown remaining (if exhausted)
+}
+
+/// Build structured view data for a key. nil optional fields mean "unknown".
+func viewDataForKey(_ k: KeyInfo, now: Double) -> KeyViewData {
+    var errorText: String? = nil
+    var cooldown: Int? = nil
+    if k.status == "exhausted" {
+        if let until = k.cooldownUntil, until > now {
+            cooldown = Int((until - now).rounded())
+        } else if let err = k.lastError, !err.display.isEmpty {
+            errorText = truncate(err.display, 60)
+        } else {
+            errorText = "exhausted"
+        }
+    } else if let err = k.lastError, !err.display.isEmpty {
+        errorText = truncate(err.display, 60)
+    }
+    let weeklyPct: Int? = k.weeklyUsage.map { Int(($0 * 100).rounded()) }
+    let daysLeft: Int? = k.daysLeft
+    let dailyCapPct: Int? = k.dailyCap.map { Int(($0 * 100).rounded()) }
+    var todayPct: Int? = nil
+    var todayRatio: Double? = nil
+    if let cap = k.dailyCap, cap > 0 {
+        let delta = k.dailyUsageDelta ?? 0.0
+        let r = max(0.0, min(1.0, delta / cap))
+        todayRatio = r
+        todayPct = Int((r * 100).rounded())
+    }
+    return KeyViewData(
+        index: k.index, isActive: k.active, status: k.status,
+        weeklyPct: weeklyPct, daysLeft: daysLeft, dailyCapPct: dailyCapPct,
+        todayPct: todayPct, todayRatio: todayRatio,
+        capped: k.dailyCapped == true, errorText: errorText, cooldownSec: cooldown
+    )
 }
 
 /// Build the detail string for an active key: weekly usage %, days left, and a
@@ -221,7 +274,8 @@ func deriveState(_ result: PollResult, now: Double) -> StatusState {
                            headline: "Gateway: DOWN",
                            rows: [KeyRow(label: "Gateway", detail: reason,
                                          isActive: false)],
-                           activeKeyIndex: nil)
+                           activeKeyIndex: nil,
+                           keyInfos: nil)
     case .up(let resp):
         let activeCount = resp.keys.filter { $0.status == "active" }.count
         let hasProblem = resp.keys.contains {
@@ -232,6 +286,7 @@ func deriveState(_ result: PollResult, now: Double) -> StatusState {
         return StatusState(level: level, glyph: glyph,
                            headline: "Gateway: up",
                            rows: resp.keys.map { rowForKey($0, now: now) },
-                           activeKeyIndex: resp.activeIndex)
+                           activeKeyIndex: resp.activeIndex,
+                           keyInfos: resp.keys)
     }
 }

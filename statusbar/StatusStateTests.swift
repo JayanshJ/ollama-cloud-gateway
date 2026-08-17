@@ -154,6 +154,42 @@ QUOTED="has spaces"
         // --- daily bar + usage detail tests ---
         DailyBarTests.run()
 
+        // --- viewDataForKey: structured fields for the custom renderer ---
+        do {
+            let k = key(0, "active", true, weeklyUsage: 0.20, dailyUsageDelta: 0.07,
+                        dailyCap: 0.14, daysLeft: 5)
+            let v = viewDataForKey(k, now: 0)
+            assertEqual(v.weeklyPct, 20, "vd weekly pct")
+            assertEqual(v.daysLeft, 5, "vd days left")
+            assertEqual(v.dailyCapPct, 14, "vd cap pct")
+            assertEqual(v.todayPct, 50, "vd today pct")
+            assertTrue(abs((v.todayRatio ?? -1) - 0.5) < 0.001, "vd today ratio")
+            assertTrue(!v.capped, "vd not capped")
+            assertTrue(v.errorText == nil, "vd no error")
+        }
+        do {
+            // capped key: today delta exceeds cap -> ratio clamps to 1.0
+            let k = key(0, "active", true, weeklyUsage: 0.30, dailyUsageDelta: 0.20,
+                        dailyCapped: true, dailyCap: 0.14, daysLeft: 4)
+            let v = viewDataForKey(k, now: 0)
+            assertTrue(v.capped, "vd capped flag")
+            assertEqual(v.todayPct, 100, "vd today clamps to 100")
+            assertTrue(abs((v.todayRatio ?? -1) - 1.0) < 0.001, "vd ratio clamps 1.0")
+        }
+        do {
+            // exhausted key -> errorText/cooldownSec populated, no usage bars
+            let k = key(0, "exhausted", false, exhaustedAt: 1000, cooldownUntil: 1723)
+            let v = viewDataForKey(k, now: 1000)
+            assertEqual(v.cooldownSec, 723, "vd cooldown seconds")
+            assertTrue(v.weeklyPct == nil, "vd exhausted no weekly")
+        }
+        do {
+            // old payload (no usage fields) -> optionals nil, no crash
+            let k = key(0, "active", true)
+            let v = viewDataForKey(k, now: 0)
+            assertTrue(v.weeklyPct == nil && v.daysLeft == nil && v.todayPct == nil, "vd old payload nils")
+        }
+
         if failures > 0 {
             print("\(failures) test(s) FAILED")
             exit(1)

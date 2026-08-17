@@ -94,19 +94,31 @@ func poll() {
 final class MenuController: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         menu.removeAllItems()
-        let head = NSMenuItem(title: cached.headline, action: nil, keyEquivalent: "")
+        // Header: title + glyph on the right.
+        let head = NSMenuItem(title: "Ollama Gateway", action: nil, keyEquivalent: "")
+        head.attributedTitle = headerAttributed("Ollama Gateway", glyph: cached.glyph)
         menu.addItem(head)
         menu.addItem(.separator())
-        for row in cached.rows {
-            let mark = row.isActive ? "▸ " : "   "
-            menu.addItem(NSMenuItem(title: "\(mark)\(row.label) — \(row.detail)",
-                                    action: nil, keyEquivalent: ""))
+
+        if let infos = cached.keyInfos {
+            for (i, k) in infos.enumerated() {
+                let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+                let view = KeyPanelView(data: viewDataForKey(k, now: Date().timeIntervalSince1970),
+                                        isFirst: i == 0)
+                item.view = view
+                menu.addItem(item)
+                if i < infos.count - 1 {
+                    menu.addItem(.separator())
+                }
+            }
+        } else {
+            // Down: show the reason row(s) as plain items.
+            for row in cached.rows {
+                menu.addItem(NSMenuItem(title: "\(row.label) — \(row.detail)",
+                                        action: nil, keyEquivalent: ""))
+            }
         }
-        if let idx = cached.activeKeyIndex {
-            menu.addItem(.separator())
-            menu.addItem(NSMenuItem(title: "Active key: #\(idx + 1)",
-                                    action: nil, keyEquivalent: ""))
-        }
+
         menu.addItem(.separator())
         let restart = NSMenuItem(title: "Restart gateway", action: #selector(AppActions.restartGateway),
                                   keyEquivalent: "")
@@ -115,6 +127,136 @@ final class MenuController: NSObject, NSMenuDelegate {
         let quit = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)),
                               keyEquivalent: "q")
         menu.addItem(quit)
+    }
+}
+
+/// Build the header line: bold title on the left, glyph on the right.
+private func headerAttributed(_ title: String, glyph: String) -> NSAttributedString {
+    let s = NSMutableAttributedString()
+    s.append(NSAttributedString(string: title + "   ",
+        attributes: [.font: NSFont.menuBarFont(ofSize: 0).with(bold: true)]))
+    s.append(NSAttributedString(string: glyph, attributes: [.font: NSFont.menuBarFont(ofSize: 0)]))
+    return s
+}
+
+private extension NSFont {
+    func with(bold: Bool) -> NSFont {
+        bold ? NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask)
+             : self
+    }
+}
+
+/// A custom view rendering one key: name (bold if active), weekly usage bar,
+/// today-vs-cap bar, days-left, capped/error/cooldown states. Theme-aware via
+/// semantic colors so it reads correctly in light and dark mode.
+final class KeyPanelView: NSView {
+    init(data: KeyViewData, isFirst: Bool) {
+        // Height: key name row + 2 bar rows + resets row. Sized to fit.
+        let height: CGFloat = 86
+        let width: CGFloat = 280
+        let frame = NSRect(x: 0, y: 0, width: width, height: height)
+        super.init(frame: frame)
+        buildSubviews(data: data)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func buildSubviews(data: KeyViewData) {
+        let labelColor = data.isActive ? NSColor.controlAccentColor : NSColor.secondaryLabelColor
+        let nameFont = NSFont.systemFont(ofSize: 13,
+            weight: data.isActive ? .semibold : .regular)
+        let name = NSTextField(labelWithString: "Key \(data.index + 1)")
+        name.font = nameFont
+        name.textColor = labelColor
+        name.frame = NSRect(x: 14, y: 62, width: 120, height: 18)
+        addSubview(name)
+
+        let statusText: String
+        if let err = data.errorText {
+            statusText = err
+        } else if let cd = data.cooldownSec {
+            statusText = "cooldown \(formatCooldown(Double(cd)))"
+        } else if data.capped {
+            statusText = "capped today"
+        } else if data.status == "active" {
+            statusText = "active"
+        } else {
+            statusText = data.status
+        }
+        let status = NSTextField(labelWithString: statusText)
+        status.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        status.textColor = data.capped ? NSColor.systemOrange : NSColor.tertiaryLabelColor
+        status.alignment = .right
+        status.frame = NSRect(x: 150, y: 62, width: 116, height: 18)
+        addSubview(status)
+
+        // Weekly usage bar
+        if let wk = data.weeklyPct {
+            addBarRow(label: "Weekly", valueText: "\(wk)%",
+                      ratio: Double(wk) / 100.0, tint: NSColor.systemBlue,
+                      y: 40)
+        }
+        // Today vs daily cap bar
+        if let todayPct = data.todayPct, let todayRatio = data.todayRatio,
+           let capPct = data.dailyCapPct {
+            let tint = data.capped ? NSColor.systemOrange : NSColor.controlAccentColor
+            addBarRow(label: "Today (cap \(capPct)%)",
+                      valueText: "\(todayPct)%", ratio: todayRatio, tint: tint, y: 18)
+        }
+
+        // Resets-in line
+        if let dl = data.daysLeft {
+            let resets = NSTextField(labelWithString: "Resets in \(dl)d")
+            resets.font = NSFont.systemFont(ofSize: 11)
+            resets.textColor = NSColor.tertiaryLabelColor
+            resets.frame = NSRect(x: 14, y: 2, width: 252, height: 14)
+            addSubview(resets)
+        }
+    }
+
+    /// One row: left label, a drawn progress bar, right value %.
+    private func addBarRow(label: String, valueText: String, ratio: Double,
+                           tint: NSColor, y: CGFloat) {
+        let lab = NSTextField(labelWithString: label)
+        lab.font = NSFont.systemFont(ofSize: 11)
+        lab.textColor = NSColor.secondaryLabelColor
+        lab.frame = NSRect(x: 14, y: y + 2, width: 96, height: 14)
+        addSubview(lab)
+
+        let bar = ProgressBarView(ratio: ratio, tint: tint)
+        bar.frame = NSRect(x: 114, y: y, width: 130, height: 12)
+        addSubview(bar)
+
+        let val = NSTextField(labelWithString: valueText)
+        val.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        val.textColor = NSColor.secondaryLabelColor
+        val.alignment = .right
+        val.frame = NSRect(x: 246, y: y + 2, width: 20, height: 14)
+        addSubview(val)
+    }
+}
+
+/// A flat drawn progress bar: rounded track + filled portion. Theme-aware.
+final class ProgressBarView: NSView {
+    let ratio: Double
+    let tint: NSColor
+    init(ratio: Double, tint: NSColor) {
+        self.ratio = max(0.0, min(1.0, ratio))
+        self.tint = tint
+        super.init(frame: .zero)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3)
+        NSColor.quaternaryLabelColor.setFill()
+        track.fill()
+        if ratio > 0 {
+            let w = bounds.width * CGFloat(ratio)
+            let fillRect = NSRect(x: 0, y: 0, width: w, height: bounds.height)
+            let fill = NSBezierPath(roundedRect: fillRect, xRadius: 3, yRadius: 3)
+            tint.setFill()
+            fill.fill()
+        }
     }
 }
 

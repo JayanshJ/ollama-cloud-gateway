@@ -6,14 +6,73 @@ struct KeyInfo: Decodable, Equatable {
     let active: Bool
     let exhaustedAt: Double?
     let cooldownUntil: Double?
-    let lastError: String?
+    let lastError: LastError?
+
+    // Usage-rotation fields. All optional + defaulted so the app keeps working
+    // against an older /keys response that lacks them (graceful decode).
+    let weeklyUsage: Double?
+    let dailyUsageDelta: Double?
+    let dailyCapped: Bool?
+    let dailyCap: Double?
+    let daysLeft: Int?
+    let resetAt: String?
 
     enum CodingKeys: String, CodingKey {
         case index, status, active
         case exhaustedAt = "exhausted_at"
         case cooldownUntil = "cooldown_until"
         case lastError = "last_error"
+        case weeklyUsage = "weekly_usage"
+        case dailyUsageDelta = "daily_usage_delta"
+        case dailyCapped = "daily_capped"
+        case dailyCap = "daily_cap"
+        case daysLeft = "days_left"
+        case resetAt = "reset_at"
     }
+
+    // Backward-compatible defaults so decoding an older /keys payload (without
+    // the usage fields) still succeeds.
+    init(index: Int, status: String, active: Bool,
+         exhaustedAt: Double? = nil, cooldownUntil: Double? = nil,
+         lastError: LastError? = nil,
+         weeklyUsage: Double? = nil, dailyUsageDelta: Double? = nil,
+         dailyCapped: Bool? = nil, dailyCap: Double? = nil,
+         daysLeft: Int? = nil, resetAt: String? = nil) {
+        self.index = index; self.status = status; self.active = active
+        self.exhaustedAt = exhaustedAt; self.cooldownUntil = cooldownUntil
+        self.lastError = lastError
+        self.weeklyUsage = weeklyUsage; self.dailyUsageDelta = dailyUsageDelta
+        self.dailyCapped = dailyCapped; self.dailyCap = dailyCap
+        self.daysLeft = daysLeft; self.resetAt = resetAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            index: try c.decode(Int.self, forKey: .index),
+            status: try c.decode(String.self, forKey: .status),
+            active: try c.decode(Bool.self, forKey: .active),
+            exhaustedAt: try c.decodeIfPresent(Double.self, forKey: .exhaustedAt),
+            cooldownUntil: try c.decodeIfPresent(Double.self, forKey: .cooldownUntil),
+            lastError: try c.decodeIfPresent(LastError.self, forKey: .lastError),
+            weeklyUsage: try c.decodeIfPresent(Double.self, forKey: .weeklyUsage),
+            dailyUsageDelta: try c.decodeIfPresent(Double.self, forKey: .dailyUsageDelta),
+            dailyCapped: try c.decodeIfPresent(Bool.self, forKey: .dailyCapped),
+            dailyCap: try c.decodeIfPresent(Double.self, forKey: .dailyCap),
+            daysLeft: try c.decodeIfPresent(Int.self, forKey: .daysLeft),
+            resetAt: try c.decodeIfPresent(String.self, forKey: .resetAt)
+        )
+    }
+}
+
+// The gateway returns last_error as an object {"status":429,"snippet":"..."}.
+// Modeling it as a struct (not String?) avoids the decode crash that previously
+// made the status bar show a false DOWN whenever any key had a last_error.
+struct LastError: Decodable, Equatable {
+    let status: Int?
+    let snippet: String?
+
+    var display: String { snippet ?? (status.map { "HTTP \($0)" } ?? "") }
 }
 
 struct KeysResponse: Decodable, Equatable {
@@ -68,17 +127,47 @@ private func rowForKey(_ k: KeyInfo, now: Double) -> KeyRow {
                           detail: "exhausted (cooldown \(formatCooldown(until - now)))",
                           isActive: k.active)
         }
-        if let err = k.lastError {
-            return KeyRow(label: label, detail: "error: \(truncate(err, 60))",
+        if let err = k.lastError, !err.display.isEmpty {
+            return KeyRow(label: label, detail: "error: \(truncate(err.display, 60))",
                           isActive: k.active)
         }
         return KeyRow(label: label, detail: "exhausted", isActive: k.active)
     }
-    if let err = k.lastError {
-        return KeyRow(label: label, detail: "error: \(truncate(err, 60))",
+    if let err = k.lastError, !err.display.isEmpty {
+        return KeyRow(label: label, detail: "error: \(truncate(err.display, 60))",
                       isActive: k.active)
     }
-    return KeyRow(label: label, detail: "active", isActive: k.active)
+    // Active key: show weekly usage + a daily-cap progress bar.
+    let detail = activeDetail(k)
+    return KeyRow(label: label, detail: detail, isActive: k.active)
+}
+
+/// Build the detail string for an active key: weekly usage %, days left, and a
+/// text progress bar of today's usage against the daily cap. If the usage
+/// fields are absent (older gateway), falls back to just "active".
+func activeDetail(_ k: KeyInfo) -> String {
+    guard let weekly = k.weeklyUsage else { return "active" }
+    let pct = Int((weekly * 100).rounded())
+    var parts: [String] = ["wk \(pct)%"]
+    if let dl = k.daysLeft { parts.append("\(dl)d left") }
+    if k.dailyCapped == true { parts.append("CAPPED") }
+    let bar = dailyBar(k)
+    return parts.joined(separator: " ") + "  " + bar
+}
+
+/// A compact text progress bar of daily usage vs the daily cap, e.g. "▰▰▱▱ 50%".
+/// 8 cells, filled proportional to daily_usage_delta / daily_cap (clamped 0..1).
+/// Returns "" if the needed fields are missing.
+func dailyBar(_ k: KeyInfo) -> String {
+    guard let cap = k.dailyCap, cap > 0 else { return "" }
+    let delta = k.dailyUsageDelta ?? 0.0
+    let ratio = max(0.0, min(1.0, delta / cap))
+    let cells = 8
+    let filled = Int((ratio * Double(cells)).rounded())
+    let bar = String(repeating: "▰", count: filled) +
+              String(repeating: "▱", count: cells - filled)
+    let pct = Int((ratio * 100).rounded())
+    return "\(bar) \(pct)%"
 }
 
 func parseEnv(_ text: String) -> [String: String] {

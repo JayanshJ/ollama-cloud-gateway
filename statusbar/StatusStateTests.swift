@@ -15,10 +15,16 @@ func assertTrue(_ cond: Bool, _ msg: String,
 
 func key(_ index: Int, _ status: String, _ active: Bool,
          exhaustedAt: Double? = nil, cooldownUntil: Double? = nil,
-         lastError: String? = nil) -> KeyInfo {
+         lastError: LastError? = nil,
+         weeklyUsage: Double? = nil, dailyUsageDelta: Double? = nil,
+         dailyCapped: Bool? = nil, dailyCap: Double? = nil,
+         daysLeft: Int? = nil) -> KeyInfo {
     KeyInfo(index: index, status: status, active: active,
             exhaustedAt: exhaustedAt, cooldownUntil: cooldownUntil,
-            lastError: lastError)
+            lastError: lastError,
+            weeklyUsage: weeklyUsage, dailyUsageDelta: dailyUsageDelta,
+            dailyCapped: dailyCapped, dailyCap: dailyCap,
+            daysLeft: daysLeft)
 }
 
 @main
@@ -58,7 +64,7 @@ struct TestRunner {
         // --- deriveState: yellow with last_error (no cooldown) ---
         do {
             let resp = KeysResponse(total: 2, activeIndex: 1, keys: [
-                key(0, "exhausted", false, lastError: "quota exceeded"),
+                key(0, "exhausted", false, lastError: LastError(status: 429, snippet: "quota exceeded")),
                 key(1, "active", true)
             ])
             let s = deriveState(.up(resp), now: 1000)
@@ -145,10 +151,73 @@ QUOTED="has spaces"
             assertTrue(sawFailover, "failover edge present")
         }
 
+        // --- daily bar + usage detail tests ---
+        DailyBarTests.run()
+
         if failures > 0 {
             print("\(failures) test(s) FAILED")
             exit(1)
         }
         print("all tests passed")
+    }
+}
+
+// Separate runner for the daily-bar tests (compiled in the same binary).
+enum DailyBarTests {
+    static func run() {
+        // bar at 0%: empty
+        let k0 = key(0, "active", true, weeklyUsage: 0.2, dailyUsageDelta: 0.0,
+                     dailyCap: 0.14, daysLeft: 5)
+        assertEqual(dailyBar(k0), "▱▱▱▱▱▱▱▱ 0%", "bar 0%")
+
+        // bar at 50%: delta 0.07 / cap 0.14 -> 4 of 8 filled
+        let k50 = key(0, "active", true, weeklyUsage: 0.2, dailyUsageDelta: 0.07,
+                      dailyCap: 0.14, daysLeft: 5)
+        assertEqual(dailyBar(k50), "▰▰▰▰▱▱▱▱ 50%", "bar 50%")
+
+        // bar clamps at 100%: delta > cap
+        let kover = key(0, "active", true, weeklyUsage: 0.2, dailyUsageDelta: 0.30,
+                        dailyCap: 0.14, daysLeft: 5)
+        assertEqual(dailyBar(kover), "▰▰▰▰▰▰▰▰ 100%", "bar clamp 100%")
+
+        // bar missing cap -> ""
+        let knocap = key(0, "active", true, weeklyUsage: 0.2, dailyUsageDelta: 0.07)
+        assertEqual(dailyBar(knocap), "", "bar no cap -> empty")
+
+        // activeDetail includes weekly %, days left, and bar
+        let s = deriveState(.up(KeysResponse(total: 1, activeIndex: 0, keys: [
+            key(0, "active", true, weeklyUsage: 0.20, dailyUsageDelta: 0.07,
+                dailyCap: 0.14, daysLeft: 5)
+        ])), now: 0)
+        assertEqual(s.rows[0].detail, "wk 20% 5d left  ▰▰▰▰▱▱▱▱ 50%", "active detail")
+
+        // CAPPED marker when daily_capped is true
+        let sc = deriveState(.up(KeysResponse(total: 1, activeIndex: 0, keys: [
+            key(0, "active", true, weeklyUsage: 0.30, dailyUsageDelta: 0.20,
+                dailyCapped: true, dailyCap: 0.14, daysLeft: 4)
+        ])), now: 0)
+        assertTrue(sc.rows[0].detail.contains("CAPPED"), "capped marker present")
+
+        // Old /keys payload (no usage fields) -> detail "active", no crash
+        let oldResp = KeysResponse(total: 1, activeIndex: 0, keys: [
+            key(0, "active", true)
+        ])
+        let so = deriveState(.up(oldResp), now: 0)
+        assertEqual(so.rows[0].detail, "active", "old payload fallback")
+
+        // last_error as object decodes without crashing (the old false-DOWN bug)
+        do {
+            let json = """
+            {"total":1,"active_index":0,"keys":[{"index":0,"status":"exhausted",
+            "active":false,"exhausted_at":1000,"cooldown_until":null,
+            "last_error":{"status":429,"snippet":"weekly usage limit"}}]}
+            """.data(using: .utf8)!
+            let resp = try JSONDecoder().decode(KeysResponse.self, from: json)
+            assertEqual(resp.keys[0].lastError?.snippet, "weekly usage limit", "last_error object decode")
+            let s = deriveState(.up(resp), now: 1001)
+            assertEqual(s.rows[0].detail, "error: weekly usage limit", "last_error row detail")
+        } catch {
+            assertTrue(false, "last_error object decode threw: \(error)")
+        }
     }
 }

@@ -97,6 +97,12 @@ class Config:
         # reset. If no reset anchor is configured for a key, the cap
         # falls back to the fixed MAX_DAILY_USAGE_FRACTION.
         self.usage_poll_seconds = int(os.getenv("USAGE_POLL_SECONDS", "60"))
+        # Minimum seconds between stored usage samples. Without this, the
+        # statusbar's 5s /usage polls (and per-request refreshes) would spam
+        # dozens of identical near-identical samples into the persisted file.
+        self.usage_min_sample_gap_seconds = int(
+            os.getenv("USAGE_MIN_SAMPLE_GAP_SECONDS", "30")
+        )
         self.daily_usage_window_seconds = int(
             os.getenv("DAILY_USAGE_WINDOW_SECONDS", str(24 * 3600))
         )
@@ -489,20 +495,43 @@ class KeyPool:
                 cap = self._dynamic_cap_for(index, usage)
                 self.dynamic_cap[index] = cap
                 samples = self.usage_samples[index]
-                samples.append((wall_now, usage))
+                # Detect a weekly rolloff/reset: usage dropped below the last
+                # sample. Clear samples so "today" restarts at 0 and the delta
+                # never goes negative. (The reset anchor's observe() also
+                # reacts, but the sample window must be reset independently.)
+                if samples and usage < samples[-1][1] - 0.005:
+                    samples.clear()
+                    self.daily_capped_at[index] = None
+                # Dedup + coalesce: skip appending if usage is unchanged from
+                # the last sample, or if the last sample is too recent (< min
+                # gap). This prevents the statusbar's 5s polls from spamming
+                # dozens of identical samples into the file.
+                min_sample_gap = getattr(self.config, "usage_min_sample_gap_seconds", 30)
+                append = True
+                if samples:
+                    last_t, last_u = samples[-1]
+                    if last_u == usage:
+                        append = False  # unchanged -> no new sample
+                    elif wall_now - last_t < min_sample_gap:
+                        # changed, but too recent -> replace the last sample
+                        # rather than append, so we keep resolution without spam.
+                        samples[-1] = (wall_now, usage)
+                        append = False
+                if append:
+                    samples.append((wall_now, usage))
                 cutoff = wall_now - window
                 while samples and samples[0][0] < cutoff:
                     samples.pop(0)
                 capped = self.daily_capped_at[index] is not None
                 if not capped and len(samples) >= 2:
-                    delta = samples[-1][1] - samples[0][1]
+                    delta = max(0.0, samples[-1][1] - samples[0][1])
                     if delta >= cap:
                         self.daily_capped_at[index] = now
                 elif capped:
                     # Re-evaluate: if the rolling delta has fallen back under
                     # the current cap, the oldest over-cap sample has aged out.
                     if len(samples) >= 2:
-                        delta = samples[-1][1] - samples[0][1]
+                        delta = max(0.0, samples[-1][1] - samples[0][1])
                         if delta < cap:
                             self.daily_capped_at[index] = None
                     elif not samples:
@@ -598,7 +627,7 @@ class KeyPool:
                 weekly_usage = samples[-1][1] if samples else None
                 delta_24h = None
                 if len(samples) >= 2:
-                    delta_24h = samples[-1][1] - samples[0][1]
+                    delta_24h = max(0.0, samples[-1][1] - samples[0][1])
                 capped_at = self.daily_capped_at.get(index)
                 # Dynamic-cap view: days_left, remaining, the live cap, reset time.
                 days_left = None

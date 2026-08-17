@@ -24,6 +24,7 @@ class TestConfig:
     exhausted_patterns = ["quota", "limit", "usage", "insufficient", "exhausted"]
     key_cooldown_seconds = 3600
     usage_poll_seconds = 60
+    usage_min_sample_gap_seconds = 30
     daily_usage_window_seconds = 24 * 3600
     max_daily_usage_fraction = 0.14
     resets_file = ""  # tests that need anchors pass a temp file per-test
@@ -370,6 +371,7 @@ class RotationAppMixin:
         cfg.exhausted_patterns = ["quota", "limit", "usage", "insufficient", "exhausted"]
         cfg.key_cooldown_seconds = 3600
         cfg.usage_poll_seconds = 60
+        cfg.usage_min_sample_gap_seconds = 30
         cfg.daily_usage_window_seconds = 24 * 3600
         cfg.max_daily_usage_fraction = 0.14
         cfg.resets_file = ""  # no anchor by default -> fixed fallback cap
@@ -617,7 +619,9 @@ class UsageRotationTests(unittest.TestCase):
         cfg.max_daily_usage_fraction = cap
         usage = FakeUsageClient(mapping)
         if clock is not None:
-            pool = gateway.KeyPool(cfg, usage_client=usage, clock=clock)
+            # Pass wall_clock=clock so sample timestamps follow the fake clock
+            # (deterministic coalescing + aging).
+            pool = gateway.KeyPool(cfg, usage_client=usage, clock=clock, wall_clock=clock)
         else:
             pool = gateway.KeyPool(cfg, usage_client=usage)
         pool._path = path
@@ -1030,6 +1034,54 @@ class DynamicCapTests(unittest.TestCase):
         self.assertAlmostEqual(after["keys"][0]["daily_usage_delta"], 0.08, places=3)
         self.assertAlmostEqual(after["keys"][1]["daily_usage_delta"], 0.05, places=3)
         os.unlink(path); os.unlink(samples_path); os.unlink(resets_path)
+
+    def test_unchanged_usage_does_not_spam_samples(self):
+        # Repeated refreshes with the same usage must not append duplicate
+        # samples (the statusbar polls /usage every 5s).
+        wall = [1786387200.0]
+        pool = self._pool(["aaa"], {0: 0.20}, resets={0: _iso_days_ahead(wall[0], 6)},
+                          wall_clock=lambda: wall[0])
+        for _ in range(10):
+            pool.refresh_usage()
+            wall[0] += 5  # 5s apart, like the statusbar
+        snap = pool.snapshot()
+        # Only one sample (all identical) -> delta None (no delta yet), no spam.
+        self.assertEqual(len(pool.usage_samples[0]), 1)
+        self.assertIsNone(snap["keys"][0]["daily_usage_delta"])
+        self._cleanup(pool)
+
+    def test_samples_coalesce_within_min_gap(self):
+        # Usage changes but within min_sample_gap -> replace last sample, don't
+        # append (keeps resolution without spam).
+        wall = [1786387200.0]
+        pool = self._pool(["aaa"], {0: 0.20}, resets={0: _iso_days_ahead(wall[0], 6)},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()               # (t0, 0.20)
+        pool._usage.mapping[0] = 0.22
+        wall[0] += 10                      # 10s < 30s gap -> replace, not append
+        pool.refresh_usage()
+        self.assertEqual(len(pool.usage_samples[0]), 1)  # replaced, not 2
+        self.assertIsNone(pool.snapshot()["keys"][0]["daily_usage_delta"])  # one sample
+        self._cleanup(pool)
+
+    def test_rolloff_clears_samples_and_delta_not_negative(self):
+        # usage drops (weekly reset) -> samples cleared, delta never negative.
+        wall = [1786387200.0]
+        pool = self._pool(["aaa"], {0: 0.40}, resets={0: _iso_days_ahead(wall[0], 6)},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        pool._usage.mapping[0] = 0.50
+        wall[0] += 100
+        pool.refresh_usage()
+        self.assertGreater(pool.snapshot()["keys"][0]["daily_usage_delta"], 0.0)
+        # Now a rolloff: usage drops back to 0.10
+        pool._usage.mapping[0] = 0.10
+        wall[0] += 100
+        pool.refresh_usage()
+        snap = pool.snapshot()
+        self.assertEqual(len(pool.usage_samples[0]), 1)  # cleared, fresh start
+        self.assertIsNone(snap["keys"][0]["daily_usage_delta"])  # not negative; one sample
+        self._cleanup(pool)
 
 
 def _iso_days_ahead(epoch_now, days):

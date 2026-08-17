@@ -2,7 +2,10 @@ import AppKit
 import Foundation
 
 // ---- config from .env ----
-let envPath = NSHomeDirectory() + "/Downloads/ollama-gateway-main/.env"
+// Canonical gateway dir is ~/Developer/ollama-gateway/ (the old
+// ~/Downloads/ollama-gateway-main/ was deleted 2026-08-17; pointing here keeps
+// the app reading the same .env the gateway uses).
+let envPath = NSHomeDirectory() + "/Developer/ollama-gateway/.env"
 let envText = (try? String(contentsOfFile: envPath, encoding: .utf8)) ?? ""
 let env = parseEnv(envText)
 let gatewayKey = env["GATEWAY_API_KEY"] ?? ""
@@ -129,6 +132,12 @@ statusItem.menu = menu
 statusItem.button?.title = cached.glyph
 
 // ---- run: poll now, then every 5s ----
+// Schedule the timer in .commonModes (not the default mode) so it keeps firing
+// while a menu is open or the app is in event-tracking mode. A default-mode
+// Timer scheduled via scheduledTimer stops firing in those states, which left
+// the status bar stuck on a stale state (e.g. "DOWN" caught during a gateway
+// restart) until the next manual interaction.
 poll()
-Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in poll() }
+let timer = Timer(timeInterval: 5.0, repeats: true) { _ in poll() }
+RunLoop.main.add(timer, forMode: .common)
 app.run()

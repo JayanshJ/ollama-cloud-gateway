@@ -225,6 +225,7 @@ All settings are env vars (set in `.env` or the environment).
 | `GATEWAY_API_KEY` | `ollama` | Local password Claude sends to the gateway. |
 | `OLLAMA_KEYS_FILE` | `~/.ollama-gateway/keys.txt` | One Ollama key per line. |
 | `OLLAMA_RESETS_FILE` | `~/.ollama-gateway/resets.json` | Per-key weekly reset anchors. |
+| `OLLAMA_SAMPLES_FILE` | `~/.ollama-gateway/usage-samples.json` | Persisted rolling daily-usage samples so the "today" bar survives restarts. |
 | `USAGE_POLL_SECONDS` | `60` | How often to refresh per-key usage from `/api/usage`. |
 | `MAX_DAILY_USAGE_FRACTION` | `0.14` | Fixed daily-cap fallback (no `resets.json`). |
 | `DYNAMIC_CAP_MIN` / `DYNAMIC_CAP_MAX` | `0.02` / `0.5` | Clamp bounds for the dynamic daily cap. |

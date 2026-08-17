@@ -27,6 +27,7 @@ class TestConfig:
     daily_usage_window_seconds = 24 * 3600
     max_daily_usage_fraction = 0.14
     resets_file = ""  # tests that need anchors pass a temp file per-test
+    samples_file = ""  # no persistence by default; per-test tmp file when needed
     dynamic_cap_min = 0.02
     dynamic_cap_max = 0.5
     reset_auto_advance = True
@@ -372,6 +373,7 @@ class RotationAppMixin:
         cfg.daily_usage_window_seconds = 24 * 3600
         cfg.max_daily_usage_fraction = 0.14
         cfg.resets_file = ""  # no anchor by default -> fixed fallback cap
+        cfg.samples_file = ""  # no persistence in rotation tests
         cfg.dynamic_cap_min = 0.02
         cfg.dynamic_cap_max = 0.5
         cfg.reset_auto_advance = True
@@ -809,11 +811,15 @@ class DynamicCapTests(unittest.TestCase):
             anchor = gateway.ResetAnchor(cfg, clock=wall_clock)
         else:
             anchor = gateway.ResetAnchor(cfg)
+        # Tests that drive time (clock) want the usage-sample wall clock to
+        # follow the same fake clock so sample aging works deterministically.
+        sample_clock = wall_clock if wall_clock is not None else clock
+        kwargs = {"usage_client": usage, "reset_anchor": anchor}
+        if sample_clock is not None:
+            kwargs["wall_clock"] = sample_clock
         if clock is not None:
-            pool = gateway.KeyPool(cfg, usage_client=usage, reset_anchor=anchor,
-                                   clock=clock)
-        else:
-            pool = gateway.KeyPool(cfg, usage_client=usage, reset_anchor=anchor)
+            kwargs["clock"] = clock
+        pool = gateway.KeyPool(cfg, **kwargs)
         pool._path = path
         pool._resets_path = resets_path
         pool._usage = usage
@@ -980,6 +986,50 @@ class DynamicCapTests(unittest.TestCase):
         self.assertEqual(snap["keys"][0]["days_left"], 6)
         self.assertAlmostEqual(snap["keys"][0]["daily_cap"], 0.80 / 6, places=2)
         self._cleanup(pool)
+
+    def test_daily_usage_samples_survive_restart(self):
+        # The "today" counter (daily_usage_delta) must survive a gateway restart.
+        # Build a pool with persistence, accumulate usage, then construct a fresh
+        # pool pointing at the same samples_file (simulating a restart) and
+        # confirm the samples + delta are preserved.
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "w") as h:
+            h.write("aaa\nbbb\n")
+        fd2, samples_path = tempfile.mkstemp(suffix=".json")
+        os.close(fd2)
+        fd3, resets_path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd3, "w") as h:
+            json.dump({"0": _iso_days_ahead(1786387200.0, 6),
+                       "1": _iso_days_ahead(1786387200.0, 6)}, h)
+        wall = [1786387200.0]
+        cfg = gateway.Config.__new__(gateway.Config)
+        cfg.keys_file = path; cfg.ollama_api_key = ""; cfg.key_cooldown_seconds = 3600
+        cfg.usage_poll_seconds = 60; cfg.daily_usage_window_seconds = 24 * 3600
+        cfg.max_daily_usage_fraction = 0.14; cfg.resets_file = resets_path
+        cfg.samples_file = samples_path; cfg.dynamic_cap_min = 0.02
+        cfg.dynamic_cap_max = 0.5; cfg.reset_auto_advance = True
+        usage = FakeUsageClient({0: 0.10, 1: 0.10})
+        anchor = gateway.ResetAnchor(cfg, clock=lambda: wall[0])
+        pool = gateway.KeyPool(cfg, usage_client=usage, reset_anchor=anchor,
+                               clock=lambda: wall[0], wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        usage.mapping[0] = 0.18  # +0.08 "today"
+        usage.mapping[1] = 0.15  # +0.05 "today"
+        wall[0] += 3600
+        pool.refresh_usage()
+        before = pool.snapshot()
+        self.assertAlmostEqual(before["keys"][0]["daily_usage_delta"], 0.08, places=3)
+        # Simulate a restart: brand-new KeyPool reading the same samples_file.
+        wall[0] += 60  # one minute later
+        anchor2 = gateway.ResetAnchor(cfg, clock=lambda: wall[0])
+        pool2 = gateway.KeyPool(cfg, usage_client=FakeUsageClient(usage.mapping),
+                                reset_anchor=anchor2,
+                                clock=lambda: wall[0], wall_clock=lambda: wall[0])
+        after = pool2.snapshot()
+        # Samples reloaded -> daily_delta preserved across the "restart"
+        self.assertAlmostEqual(after["keys"][0]["daily_usage_delta"], 0.08, places=3)
+        self.assertAlmostEqual(after["keys"][1]["daily_usage_delta"], 0.05, places=3)
+        os.unlink(path); os.unlink(samples_path); os.unlink(resets_path)
 
 
 def _iso_days_ahead(epoch_now, days):

@@ -107,6 +107,14 @@ class Config:
             "OLLAMA_RESETS_FILE",
             os.path.expanduser("~/.ollama-gateway/resets.json"),
         )
+        # Where the rolling daily-usage samples are persisted so the "today"
+        # usage bar/counter survives gateway restarts (without this, a restart
+        # zeroes daily_delta, which lets a user overspend that day). Contains
+        # only {key_index: [[wall_epoch, usage_fraction], ...]} — no key text.
+        self.samples_file = os.getenv(
+            "OLLAMA_SAMPLES_FILE",
+            os.path.expanduser("~/.ollama-gateway/usage-samples.json"),
+        )
         self.dynamic_cap_min = float(os.getenv("DYNAMIC_CAP_MIN", "0.02"))
         self.dynamic_cap_max = float(os.getenv("DYNAMIC_CAP_MAX", "0.5"))
         # After a reset anchor passes, auto-advance it +7 days if True
@@ -302,9 +310,11 @@ class KeyPool:
     only per-index state is.
     """
 
-    def __init__(self, config, usage_client=None, reset_anchor=None, clock=time.monotonic):
+    def __init__(self, config, usage_client=None, reset_anchor=None,
+                 clock=time.monotonic, wall_clock=time.time):
         self.config = config
         self._clock = clock
+        self._wall_clock = wall_clock  # for usage-sample timestamps (persisted)
         self.usage_client = usage_client
         self.reset_anchor = reset_anchor
         self.keys = self._load()
@@ -314,9 +324,13 @@ class KeyPool:
             for _ in self.keys
         ]
         # Per-key rolling usage samples for the daily cap:
-        # index -> list of (clock_time, weekly_usage_fraction), ascending.
+        # index -> list of (wall_epoch, weekly_usage_fraction), ascending.
+        # Persisted to samples_file so a restart doesn't zero the "today" bar.
         self.usage_samples = {i: [] for i in range(len(self.keys))}
+        self._load_samples()
         # Per-key daily-cap lock: index -> clock time the cap was hit, or None.
+        # (Process-lifetime; not persisted — a restart clears a daily cap, which
+        # is safe because the persisted samples will re-trigger it if needed.)
         self.daily_capped_at = {i: None for i in range(len(self.keys))}
         # Last computed per-key dynamic cap (for snapshot visibility).
         self.dynamic_cap = {i: None for i in range(len(self.keys))}
@@ -342,6 +356,59 @@ class KeyPool:
         if not keys and self.config.ollama_api_key:
             keys = [self.config.ollama_api_key]
         return keys
+
+    def _load_samples(self):
+        """Load persisted rolling usage samples so the "today" bar survives restarts.
+
+        File shape: {"0": [[epoch, usage], ...], "1": [[...], ...]}. Samples
+        older than the daily window are dropped on load. Best-effort: a missing
+        or corrupt file just starts the day at zero (the old behavior).
+        """
+        path = getattr(self.config, "samples_file", None)
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle) or {}
+        except (OSError, ValueError):
+            return
+        window = getattr(self.config, "daily_usage_window_seconds", 24 * 3600)
+        now = self._wall_clock()
+        cutoff = now - window
+        for k, v in raw.items():
+            try:
+                idx = int(k)
+            except (TypeError, ValueError):
+                continue
+            if idx not in self.usage_samples:
+                continue
+            pairs = []
+            for entry in v:
+                if not isinstance(entry, list) or len(entry) != 2:
+                    continue
+                t, u = entry[0], entry[1]
+                if not isinstance(t, (int, float)) or not isinstance(u, (int, float)):
+                    continue
+                if t < cutoff:
+                    continue  # aged out before the restart
+                pairs.append((float(t), float(u)))
+            self.usage_samples[idx] = pairs
+
+    def _save_samples(self):
+        """Persist the current rolling usage samples (called under self._lock)."""
+        path = getattr(self.config, "samples_file", None)
+        if not path:
+            return
+        out = {str(i): [[t, u] for (t, u) in samples]
+               for i, samples in self.usage_samples.items()}
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(out, handle)
+            os.replace(tmp, path)
+        except OSError:
+            pass  # never let a write failure break routing
 
     def size(self):
         return len(self.keys)
@@ -405,6 +472,7 @@ class KeyPool:
         if self.usage_client is None:
             return
         now = self._clock()
+        wall_now = self._wall_clock()  # persisted-sample timestamps (survive restart)
         window = getattr(self.config, "daily_usage_window_seconds", 24 * 3600)
         # Fetch each key's usage outside the lock; failures yield None and the
         # pool simply keeps whatever samples it already had for that key.
@@ -421,8 +489,8 @@ class KeyPool:
                 cap = self._dynamic_cap_for(index, usage)
                 self.dynamic_cap[index] = cap
                 samples = self.usage_samples[index]
-                samples.append((now, usage))
-                cutoff = now - window
+                samples.append((wall_now, usage))
+                cutoff = wall_now - window
                 while samples and samples[0][0] < cutoff:
                     samples.pop(0)
                 capped = self.daily_capped_at[index] is not None
@@ -439,6 +507,7 @@ class KeyPool:
                             self.daily_capped_at[index] = None
                     elif not samples:
                         self.daily_capped_at[index] = None
+            self._save_samples()  # persist so a restart keeps the "today" bar
         # Feed the reset anchor (wall-clock self-correction) AFTER cap
         # computation so this cycle's cap used the pre-correction anchor.
         if self.reset_anchor is not None:

@@ -5,8 +5,9 @@ __pycache__/
 certs/
 keys.txt
 
-# Usage-rotation runtime state: per-key reset anchors (user-specific, local)
+# Usage-rotation runtime state: per-key reset anchors + daily samples (local)
 resets.json
+usage-samples.json
 
 # Built statusbar binaries (regenerate with statusbar/build.sh)
 statusbar/ollama-status-bar

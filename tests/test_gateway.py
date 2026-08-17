@@ -26,6 +26,10 @@ class TestConfig:
     usage_poll_seconds = 60
     daily_usage_window_seconds = 24 * 3600
     max_daily_usage_fraction = 0.14
+    resets_file = ""  # tests that need anchors pass a temp file per-test
+    dynamic_cap_min = 0.02
+    dynamic_cap_max = 0.5
+    reset_auto_advance = True
     route_overrides = {
         "claude-sonnet-4-6": "kimi-k2.7-code",
         "claude-opus-4-8": "deepseek-v4-pro",
@@ -364,6 +368,13 @@ class RotationAppMixin:
         cfg.exhausted_statuses = {402, 429}
         cfg.exhausted_patterns = ["quota", "limit", "usage", "insufficient", "exhausted"]
         cfg.key_cooldown_seconds = 3600
+        cfg.usage_poll_seconds = 60
+        cfg.daily_usage_window_seconds = 24 * 3600
+        cfg.max_daily_usage_fraction = 0.14
+        cfg.resets_file = ""  # no anchor by default -> fixed fallback cap
+        cfg.dynamic_cap_min = 0.02
+        cfg.dynamic_cap_max = 0.5
+        cfg.reset_auto_advance = True
         cfg.route_overrides = {
             "claude-sonnet-4-6": "kimi-k2.7-code",
             "claude-opus-4-8": "deepseek-v4-pro",
@@ -766,6 +777,198 @@ class UsageRotationTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
             os.unlink(app._keys_path)
+
+
+class DynamicCapTests(unittest.TestCase):
+    """Tests for the per-key dynamic daily cap and reset-anchor self-correction."""
+
+    def _pool(self, keys, mapping, resets=None, cap_min=0.02, cap_max=0.5,
+              fallback=0.14, window=24 * 3600, clock=None, wall_clock=None,
+              auto_advance=True):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "w") as handle:
+            handle.write("\n".join(keys) + "\n")
+        resets_path = ""
+        if resets is not None:
+            fd2, resets_path = tempfile.mkstemp(suffix=".json")
+            with os.fdopen(fd2, "w") as handle:
+                json.dump({str(k): v for k, v in resets.items()}, handle)
+        cfg = gateway.Config.__new__(gateway.Config)
+        cfg.keys_file = path
+        cfg.ollama_api_key = ""
+        cfg.key_cooldown_seconds = 3600
+        cfg.usage_poll_seconds = 60
+        cfg.daily_usage_window_seconds = window
+        cfg.max_daily_usage_fraction = fallback
+        cfg.resets_file = resets_path
+        cfg.dynamic_cap_min = cap_min
+        cfg.dynamic_cap_max = cap_max
+        cfg.reset_auto_advance = auto_advance
+        usage = FakeUsageClient(mapping)
+        if wall_clock is not None:
+            anchor = gateway.ResetAnchor(cfg, clock=wall_clock)
+        else:
+            anchor = gateway.ResetAnchor(cfg)
+        if clock is not None:
+            pool = gateway.KeyPool(cfg, usage_client=usage, reset_anchor=anchor,
+                                   clock=clock)
+        else:
+            pool = gateway.KeyPool(cfg, usage_client=usage, reset_anchor=anchor)
+        pool._path = path
+        pool._resets_path = resets_path
+        pool._usage = usage
+        pool._anchor = anchor
+        return pool
+
+    def _cleanup(self, pool):
+        os.unlink(pool._path)
+        if pool._resets_path:
+            os.unlink(pool._resets_path)
+
+    def test_dynamic_cap_fresh_week_matches_fixed(self):
+        # remaining ~1.0, days_left=6 -> 1.0/7 ~ 0.143 ~ the fixed 0.14
+        wall = [1786387200.0]  # arbitrary "now"
+        reset_iso = _iso_days_ahead(wall[0], 6)
+        pool = self._pool(["aaa"], {0: 0.0}, resets={0: reset_iso},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        cap = pool.dynamic_cap[0]
+        self.assertAlmostEqual(cap, 1.0 / 7, places=2)
+        self._cleanup(pool)
+
+    def test_dynamic_cap_your_example_90pct_remaining_2_days(self):
+        # remaining 0.90, days_left=2 -> 0.90 / 3 = 0.30
+        wall = [1786387200.0]
+        reset_iso = _iso_days_ahead(wall[0], 2)
+        pool = self._pool(["aaa"], {0: 0.10}, resets={0: reset_iso},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        self.assertAlmostEqual(pool.dynamic_cap[0], 0.30, places=2)
+        self._cleanup(pool)
+
+    def test_dynamic_cap_tightens_late_in_week_low_remaining(self):
+        # remaining 0.10, days_left=5 -> 0.10/6 ~ 0.0167 -> clamped to MIN 0.02
+        wall = [1786387200.0]
+        reset_iso = _iso_days_ahead(wall[0], 5)
+        pool = self._pool(["aaa"], {0: 0.90}, resets={0: reset_iso},
+                          cap_min=0.02, wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        self.assertEqual(pool.dynamic_cap[0], 0.02)  # clamped to min
+        self._cleanup(pool)
+
+    def test_dynamic_cap_final_hours_opens_up(self):
+        # days_left=0 (reset imminent), remaining 0.40 -> 0.40/1 = 0.40
+        wall = [1786387200.0]
+        reset_iso = _iso_days_ahead(wall[0], 0)  # reset is "today"
+        pool = self._pool(["aaa"], {0: 0.60}, resets={0: reset_iso},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        self.assertAlmostEqual(pool.dynamic_cap[0], 0.40, places=2)
+        self._cleanup(pool)
+
+    def test_dynamic_cap_clamps_to_max(self):
+        # remaining 1.0, days_left=0 -> 1.0/1 = 1.0 -> clamped to MAX 0.5
+        wall = [1786387200.0]
+        reset_iso = _iso_days_ahead(wall[0], 0)
+        pool = self._pool(["aaa"], {0: 0.0}, resets={0: reset_iso},
+                          cap_max=0.5, wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        self.assertEqual(pool.dynamic_cap[0], 0.5)
+        self._cleanup(pool)
+
+    def test_no_anchor_falls_back_to_fixed_cap(self):
+        # no resets.json -> dynamic cap = the fixed fallback 0.14
+        pool = self._pool(["aaa", "bbb"], {0: 0.50, 1: 0.10})  # no resets arg
+        pool.refresh_usage()
+        self.assertEqual(pool.dynamic_cap[0], 0.14)
+        self.assertEqual(pool.dynamic_cap[1], 0.14)
+        self._cleanup(pool)
+
+    def test_dynamic_cap_locks_when_delta_exceeds_per_key_cap(self):
+        # key 0: remaining 0.90, days_left 2 -> cap 0.30. Raise usage by 0.35
+        # (> 0.30) -> daily-capped. key 1: remaining 0.95, days_left 2 -> cap
+        # 0.317; raise by only 0.10 -> NOT capped. Proves the cap is per-key
+        # and dynamic, not the fixed 0.14.
+        wall = [1786387200.0]
+        reset_iso = _iso_days_ahead(wall[0], 2)
+        pool = self._pool(["aaa", "bbb"], {0: 0.10, 1: 0.05},
+                          resets={0: reset_iso, 1: reset_iso},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        # now bump both usages past/at their caps
+        pool._usage.mapping[0] = 0.45  # delta 0.35 > cap 0.30 -> cap key 0
+        pool._usage.mapping[1] = 0.15  # delta 0.10 < cap 0.317 -> leave key 1
+        wall[0] += 100.0
+        pool.refresh_usage()
+        snap = pool.snapshot()
+        self.assertTrue(snap["keys"][0]["daily_capped"])
+        self.assertFalse(snap["keys"][1]["daily_capped"])
+        self._cleanup(pool)
+
+    def test_reset_anchor_self_corrects_on_early_rolloff(self):
+        # Seed reset 6 days out. Observe usage drop BEFORE the anchor -> anchor
+        # pulled to now+7d (auto-advance). The saved file should reflect it.
+        wall = [1786387200.0]
+        reset_iso = _iso_days_ahead(wall[0], 6)
+        pool = self._pool(["aaa"], {0: 0.50}, resets={0: reset_iso},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        pool._usage.mapping[0] = 0.20  # drop -> rolloff detected
+        pool.refresh_usage()
+        new_iso = pool._anchor.anchor_iso(0)
+        # new anchor should be ~7 days from now, not the original 6
+        self.assertIsNotNone(new_iso)
+        self.assertNotEqual(new_iso, reset_iso)
+        self._cleanup(pool)
+
+    def test_reset_anchor_nudges_forward_when_reset_missed(self):
+        # Seed reset in the PAST (already passed) but usage has NOT dropped ->
+        # anchor pushed +1 day each observe.
+        wall = [1786387200.0]
+        past_iso = _iso_days_ahead(wall[0], -1)  # 1 day ago
+        pool = self._pool(["aaa"], {0: 0.50}, resets={0: past_iso},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        # usage unchanged (0.50) -> anchor should move +1 day from the past anchor
+        new_iso = pool._anchor.anchor_iso(0)
+        self.assertIsNotNone(new_iso)
+        self.assertNotEqual(new_iso, past_iso)
+        self._cleanup(pool)
+
+    def test_reset_anchor_advances_on_rolloff_at_anchor(self):
+        # Reset is "now" (days_left 0) and usage drops -> anchor advances +7d.
+        wall = [1786387200.0]
+        now_iso = _iso_days_ahead(wall[0], 0)
+        pool = self._pool(["aaa"], {0: 0.50}, resets={0: now_iso},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        pool._usage.mapping[0] = 0.10  # drop right at the anchor
+        pool.refresh_usage()
+        new_iso = pool._anchor.anchor_iso(0)
+        # should be ~7 days ahead now
+        self.assertIsNotNone(new_iso)
+        self._cleanup(pool)
+
+    def test_snapshot_exposes_dynamic_fields(self):
+        wall = [1786387200.0]
+        reset_iso = _iso_days_ahead(wall[0], 6)
+        pool = self._pool(["aaa"], {0: 0.20}, resets={0: reset_iso},
+                          wall_clock=lambda: wall[0])
+        pool.refresh_usage()
+        snap = pool.snapshot()
+        k = snap["keys"][0]
+        self.assertEqual(k["days_left"], 6)
+        self.assertAlmostEqual(k["remaining"], 0.80, places=2)
+        self.assertAlmostEqual(k["daily_cap"], 0.80 / 7, places=2)
+        self.assertEqual(k["reset_at"], reset_iso)
+        self._cleanup(pool)
+
+
+def _iso_days_ahead(epoch_now, days):
+    """Return an ISO-8601 UTC timestamp `days` from epoch_now."""
+    import datetime as _dt
+    target = _dt.datetime.utcfromtimestamp(epoch_now + days * 86400)
+    return target.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 if __name__ == "__main__":

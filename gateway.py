@@ -83,6 +83,35 @@ class Config:
             if p.strip()
         ]
         self.key_cooldown_seconds = int(os.getenv("KEY_COOLDOWN_SECONDS", "3600"))
+        # Usage-based rotation: the gateway reads each key's weekly usage
+        # fraction from OLLAMA_BASE_URL/api/usage and routes to the least-used
+        # active key. A key whose weekly usage rose by more than its daily cap
+        # over the rolling DAILY_USAGE_WINDOW_SECONDS is locked (skipped) until
+        # the oldest sample in the window rolls out.
+        # The daily cap is DYNAMIC per key: dynamic_cap = clamp(
+        #   remaining_weekly / (days_left + 1), DYNAMIC_CAP_MIN, DYNAMIC_CAP_MAX)
+        # where days_left comes from the per-key reset anchor in resets_file
+        # and remaining = 1.0 - weekly.usage. The "+1" absorbs the floor
+        # imprecision of whole-day "days remaining" so the budget can't run out
+        # before reset. If no reset anchor is configured for a key, the cap
+        # falls back to the fixed MAX_DAILY_USAGE_FRACTION.
+        self.usage_poll_seconds = int(os.getenv("USAGE_POLL_SECONDS", "60"))
+        self.daily_usage_window_seconds = int(
+            os.getenv("DAILY_USAGE_WINDOW_SECONDS", str(24 * 3600))
+        )
+        self.max_daily_usage_fraction = float(
+            os.getenv("MAX_DAILY_USAGE_FRACTION", "0.14")
+        )
+        self.resets_file = os.getenv(
+            "OLLAMA_RESETS_FILE",
+            os.path.expanduser("~/.ollama-gateway/resets.json"),
+        )
+        self.dynamic_cap_min = float(os.getenv("DYNAMIC_CAP_MIN", "0.02"))
+        self.dynamic_cap_max = float(os.getenv("DYNAMIC_CAP_MAX", "0.5"))
+        # After a reset anchor passes, auto-advance it +7 days if True
+        # (assume a fixed weekly cadence). Self-correction will still push the
+        # anchor forward if usage does not actually drop on the reset day.
+        self.reset_auto_advance = os.getenv("RESET_AUTO_ADVANCE", "1") == "1"
         self.route_overrides = {
             "claude-sonnet-4-6": os.getenv("OLLAMA_SONNET_MODEL", "kimi-k2.7-code"),
             "claude-opus-4-8": os.getenv("OLLAMA_OPUS_MODEL", "deepseek-v4-pro"),
@@ -97,24 +126,193 @@ class Config:
             )
 
 
+def _parse_iso_utc(text):
+    """Parse an ISO-8601 timestamp (with trailing Z or offset) to epoch seconds.
+
+    Returns None if the text is blank or unparseable. Ollama's usage endpoint
+    uses "...Z" UTC; resets.json is written the same way.
+    """
+    if not text or not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw:
+        return None
+    # Python's fromisoformat gained Z support in 3.11; normalize for older.
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        import datetime as _dt
+        return _dt.datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return None
+
+
+def _format_iso_utc(epoch):
+    """Format epoch seconds as an ISO-8601 UTC string with trailing Z."""
+    if epoch is None:
+        return None
+    import datetime as _dt
+    try:
+        return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+class ResetAnchor:
+    """Per-key weekly-limit reset anchor, persisted to a JSON file.
+
+    Each entry is an ISO-8601 UTC timestamp of that key's next weekly-limit
+    reset. The gateway uses ``days_left = floor((reset_at - now) / 86400)`` to
+    compute a dynamic daily cap. Ollama does not expose a reset timestamp, so
+    the anchor is seeded by the user and then **self-corrected** from observed
+    usage behavior:
+
+    - If a key's ``weekly.usage`` *drops* before its anchor (old spend rolled
+      off early -> the real window reset sooner than expected), the anchor is
+      pulled forward to now and (if auto-advance is on) +7 days is added.
+    - If now passes the anchor and usage has *not* dropped (the reset didn't
+      happen on the seeded day), the anchor is pushed +1 day at a time until
+      usage finally drops, then auto-advanced +7 days.
+
+    This converges on the true cadence over ~1-2 weeks without the user
+    hand-correcting. Missing/empty file -> all anchors None -> callers fall
+    back to the fixed MAX_DAILY_USAGE_FRACTION. File access is lock-protected
+    and best-effort: a read/write error never raises (routing falls back).
+    """
+
+    SECONDS_PER_DAY = 86400
+
+    def __init__(self, config, clock=time.time):
+        self.config = config
+        self._clock = clock  # wall-clock (time.time), NOT monotonic
+        self._lock = threading.Lock()
+        self._anchors = {}  # index -> epoch seconds (or None)
+        self._last_usage = {}  # index -> last seen weekly.usage, for drop detection
+        self._load()
+
+    def _load(self):
+        path = getattr(self.config, "resets_file", None)
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle) or {}
+        except (OSError, ValueError):
+            return
+        for key, value in raw.items():
+            try:
+                index = int(key)
+            except (TypeError, ValueError):
+                continue
+            self._anchors[index] = _parse_iso_utc(value)
+
+    def _save(self):
+        path = getattr(self.config, "resets_file", None)
+        if not path:
+            return
+        out = {str(i): _format_iso_utc(e) for i, e in self._anchors.items()}
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(out, handle, indent=2, sort_keys=True)
+            os.replace(tmp, path)
+        except OSError:
+            pass  # never let a write failure break routing
+
+    def days_left(self, index):
+        """Whole-day floor of time until this key's reset, or None if no anchor.
+
+        6 days 21 hours -> 6. None means "unknown" -> use the fixed fallback cap.
+        """
+        with self._lock:
+            anchor = self._anchors.get(index)
+        if anchor is None:
+            return None
+        now = self._clock()
+        remaining_seconds = anchor - now
+        if remaining_seconds <= 0:
+            return 0
+        return int(remaining_seconds // self.SECONDS_PER_DAY)
+
+    def anchor_iso(self, index):
+        with self._lock:
+            return _format_iso_utc(self._anchors.get(index))
+
+    def observe(self, index, weekly_usage):
+        """Feed the latest weekly.usage for a key so the anchor can self-correct.
+
+        Called from KeyPool.refresh_usage after a successful fetch. Detects a
+        usage *drop* (rolloff) and advances the anchor; also handles a passed
+        anchor with no drop by pushing it forward a day. No-op if no anchor.
+        """
+        if weekly_usage is None:
+            return
+        auto = getattr(self.config, "reset_auto_advance", True)
+        week = 7 * self.SECONDS_PER_DAY
+        now = self._clock()
+        with self._lock:
+            anchor = self._anchors.get(index)
+            prev = self._last_usage.get(index)
+            self._last_usage[index] = weekly_usage
+            if anchor is None:
+                return
+            dropped = prev is not None and weekly_usage < prev - 0.005
+            passed = now >= anchor
+            changed = False
+            if dropped and passed:
+                # Rolloff happened on/after the anchor -> reset landed. Advance.
+                self._anchors[index] = anchor + week if auto else now
+                changed = True
+            elif dropped and not passed:
+                # Rolloff BEFORE the anchor -> real reset was earlier than seeded.
+                # Pull the anchor to now and advance a week (if auto).
+                self._anchors[index] = (now + week) if auto else now
+                changed = True
+            elif passed and not dropped:
+                # Anchor passed but usage hasn't dropped -> reset is later than
+                # seeded. Nudge +1 day; keep nudging on subsequent observes.
+                self._anchors[index] = anchor + self.SECONDS_PER_DAY
+                changed = True
+        if changed:
+            self._save()
+
+
 class KeyPool:
     """A rotating pool of Ollama Cloud API keys.
 
-    The active key is used for new requests. When the gateway detects a
-    usage-exhausted upstream response it marks the active key exhausted and
-    advances. Exhausted keys revive after KEY_COOLDOWN_SECONDS. Key text is
-    never exposed through snapshot(); only per-index state is.
+    Selection is usage-aware: the gateway reads each key's weekly usage
+    fraction (via UsageClient) and routes new requests to the least-used
+    active key, so load spreads across accounts and neither is burned first.
+    A key whose weekly usage rose by more than its DYNAMIC daily cap over the
+    rolling DAILY_USAGE_WINDOW_SECONDS is "daily-capped": it is skipped until
+    the oldest sample in its window rolls out, pacing usage across the week.
+    The dynamic cap = clamp(remaining / (days_left + 1), MIN, MAX) per key,
+    derived from the reset anchor (see ResetAnchor); if no anchor is set it
+    falls back to MAX_DAILY_USAGE_FRACTION. Exhaustion failover (402/429 from
+    Ollama) remains the last line of defense and is handled by
+    mark_exhausted()/advance(). Key text is never exposed through snapshot();
+    only per-index state is.
     """
 
-    def __init__(self, config, clock=time.monotonic):
+    def __init__(self, config, usage_client=None, reset_anchor=None, clock=time.monotonic):
         self.config = config
         self._clock = clock
+        self.usage_client = usage_client
+        self.reset_anchor = reset_anchor
         self.keys = self._load()
         self.active_index = 0
         self.state = [
             {"status": "active", "exhausted_at": None, "last_error": None}
             for _ in self.keys
         ]
+        # Per-key rolling usage samples for the daily cap:
+        # index -> list of (clock_time, weekly_usage_fraction), ascending.
+        self.usage_samples = {i: [] for i in range(len(self.keys))}
+        # Per-key daily-cap lock: index -> clock time the cap was hit, or None.
+        self.daily_capped_at = {i: None for i in range(len(self.keys))}
+        # Last computed per-key dynamic cap (for snapshot visibility).
+        self.dynamic_cap = {i: None for i in range(len(self.keys))}
         self._lock = threading.Lock()
         if not self.keys:
             raise GatewayError(
@@ -154,6 +352,88 @@ class KeyPool:
                         record["exhausted_at"] = None
                         record["last_error"] = None
 
+    def _dynamic_cap_for(self, index, weekly_usage):
+        """Compute this key's current daily cap.
+
+        With a reset anchor: clamp(remaining / (days_left + 1), MIN, MAX) where
+        remaining = 1.0 - weekly_usage and days_left is the floored whole-day
+        count from ResetAnchor. The +1 absorbs the floor imprecision (6d21h
+        shows as "6") so the budget can't run out before reset. Without an
+        anchor (or unknown usage), fall back to MAX_DAILY_USAGE_FRACTION.
+        """
+        fallback = getattr(self.config, "max_daily_usage_fraction", 0.14)
+        cap_min = getattr(self.config, "dynamic_cap_min", 0.02)
+        cap_max = getattr(self.config, "dynamic_cap_max", 0.5)
+        if self.reset_anchor is None or weekly_usage is None:
+            return fallback
+        days_left = self.reset_anchor.days_left(index)
+        if days_left is None:
+            return fallback
+        remaining = max(0.0, 1.0 - weekly_usage)
+        cap = remaining / (days_left + 1)
+        return max(cap_min, min(cap_max, cap))
+
+    def refresh_usage(self):
+        """Pull each key's weekly usage fraction and update rolling samples.
+
+        Fetches happen outside the pool lock (UsageClient is internally
+        thread-safe). For each key with a fresh usage value we append a
+        (now, usage) sample, drop samples older than DAILY_USAGE_WINDOW_SECONDS,
+        and compute the 24h delta = latest - oldest-in-window. A key whose delta
+        exceeds its DYNAMIC daily cap is marked daily-capped (locked). A
+        daily-capped key is unlocked once its rolling delta has fallen back
+        under the (current) cap. Each fetched usage is also fed to the
+        ResetAnchor so the per-key reset time can self-correct. Usage-fetch
+        failures are swallowed (UsageClient returns the last cached value or
+        None), so a flaky upstream never breaks routing.
+        """
+        if self.usage_client is None:
+            return
+        now = self._clock()
+        window = getattr(self.config, "daily_usage_window_seconds", 24 * 3600)
+        # Fetch each key's usage outside the lock; failures yield None and the
+        # pool simply keeps whatever samples it already had for that key.
+        fetched = {}
+        for index in range(len(self.keys)):
+            fetched[index] = self.usage_client.get(index, self.keys[index])
+        with self._lock:
+            for index, usage in fetched.items():
+                if usage is None:
+                    continue
+                # Compute this cycle's cap BEFORE feeding the anchor, so the cap
+                # reflects the current (pre-correction) reset time. observe()
+                # may then self-correct the anchor for the NEXT cycle.
+                cap = self._dynamic_cap_for(index, usage)
+                self.dynamic_cap[index] = cap
+                samples = self.usage_samples[index]
+                samples.append((now, usage))
+                cutoff = now - window
+                while samples and samples[0][0] < cutoff:
+                    samples.pop(0)
+                capped = self.daily_capped_at[index] is not None
+                if not capped and len(samples) >= 2:
+                    delta = samples[-1][1] - samples[0][1]
+                    if delta >= cap:
+                        self.daily_capped_at[index] = now
+                elif capped:
+                    # Re-evaluate: if the rolling delta has fallen back under
+                    # the current cap, the oldest over-cap sample has aged out.
+                    if len(samples) >= 2:
+                        delta = samples[-1][1] - samples[0][1]
+                        if delta < cap:
+                            self.daily_capped_at[index] = None
+                    elif not samples:
+                        self.daily_capped_at[index] = None
+        # Feed the reset anchor (wall-clock self-correction) AFTER cap
+        # computation so this cycle's cap used the pre-correction anchor.
+        if self.reset_anchor is not None:
+            for index, usage in fetched.items():
+                if usage is not None:
+                    self.reset_anchor.observe(index, usage)
+
+    def _is_daily_capped(self, index):
+        return self.daily_capped_at.get(index) is not None
+
     def current(self):
         with self._lock:
             if not self.state:
@@ -164,19 +444,36 @@ class KeyPool:
             return None
 
     def acquire(self):
-        """Atomically return (index, key) for the active key, or (None, None).
+        """Atomically return (index, key) for the best active key, or (None, None).
 
+        Selection is usage-aware: among active keys that are not daily-capped,
+        pick the one with the lowest weekly usage fraction (least-used routing,
+        so load spreads across accounts). Ties break to the lowest index. Keys
+        whose usage is unknown (never fetched / upstream down) are treated as
+        having usage +inf so known-usage keys are preferred but an unknown key
+        is still usable if it's the only active one. If every active key is
+        daily-capped, fall back to the least-used active key anyway (a capped
+        key is better than no key — Ollama will still serve until the weekly
+        limit truly hits, at which point exhaustion failover takes over).
         Capturing the index under the lock lets callers mark exactly the key
-        they used, even if another thread advances active_index before they
-        finish using it.
+        they used even if another thread changes state before they finish.
         """
         with self._lock:
             if not self.state:
                 return None, None
-            index = self.active_index
-            if self.state[index]["status"] == "active":
-                return index, self.keys[index]
-            return None, None
+            active = [
+                i for i, r in enumerate(self.state) if r["status"] == "active"
+            ]
+            if not active:
+                return None, None
+            uncapped = [i for i in active if not self._is_daily_capped(i)]
+            pool_to_consider = uncapped if uncapped else active
+            usage_of = {}
+            for i in pool_to_consider:
+                samples = self.usage_samples.get(i) or []
+                usage_of[i] = samples[-1][1] if samples else float("inf")
+            best = min(pool_to_consider, key=lambda i: (usage_of[i], i))
+            return best, self.keys[best]
 
     def mark_exhausted(self, index, error):
         with self._lock:
@@ -206,11 +503,31 @@ class KeyPool:
     def snapshot(self):
         with self._lock:
             cooldown = self.config.key_cooldown_seconds
+            window = getattr(self.config, "daily_usage_window_seconds", 24 * 3600)
+            fallback_cap = getattr(self.config, "max_daily_usage_fraction", 0.14)
             out = []
             for index, record in enumerate(self.state):
                 cooldown_until = None
                 if record["status"] == "exhausted" and record["exhausted_at"] is not None and cooldown > 0:
                     cooldown_until = record["exhausted_at"] + cooldown
+                samples = self.usage_samples.get(index) or []
+                weekly_usage = samples[-1][1] if samples else None
+                delta_24h = None
+                if len(samples) >= 2:
+                    delta_24h = samples[-1][1] - samples[0][1]
+                capped_at = self.daily_capped_at.get(index)
+                # Dynamic-cap view: days_left, remaining, the live cap, reset time.
+                days_left = None
+                reset_at = None
+                remaining = None
+                if self.reset_anchor is not None:
+                    days_left = self.reset_anchor.days_left(index)
+                    reset_at = self.reset_anchor.anchor_iso(index)
+                if weekly_usage is not None:
+                    remaining = max(0.0, 1.0 - weekly_usage)
+                dyn_cap = self.dynamic_cap.get(index)
+                if dyn_cap is None:
+                    dyn_cap = fallback_cap
                 out.append(
                     {
                         "index": index,
@@ -219,6 +536,15 @@ class KeyPool:
                         "exhausted_at": record["exhausted_at"],
                         "cooldown_until": cooldown_until,
                         "last_error": record["last_error"],
+                        "weekly_usage": weekly_usage,
+                        "remaining": remaining,
+                        "daily_usage_delta": delta_24h,
+                        "daily_capped": capped_at is not None,
+                        "daily_capped_at": capped_at,
+                        "daily_cap": dyn_cap,
+                        "days_left": days_left,
+                        "reset_at": reset_at,
+                        "daily_window_seconds": window,
                     }
                 )
             return {"total": len(out), "active_index": self.active_index, "keys": out}
@@ -234,6 +560,9 @@ class KeyPool:
                     self.state.append(
                         {"status": "active", "exhausted_at": None, "last_error": None}
                     )
+                    self.usage_samples[len(self.keys) - 1] = []
+                    self.daily_capped_at[len(self.keys) - 1] = None
+                    self.dynamic_cap[len(self.keys) - 1] = None
                     existing.add(key)
 
 
@@ -259,6 +588,79 @@ def upstream_error(status, payload):
             "upstream_authentication_error",
         )
     return GatewayError(status, message[:1000], "upstream_api_error")
+
+
+class UsageClient:
+    """Reads per-key weekly usage fraction from OLLAMA_BASE_URL/api/usage.
+
+    Ollama Cloud exposes ``GET /api/usage`` (Bearer-authed with the Ollama key)
+    returning ``{"limits":{"weekly":{"usage":<0.0-1.0>, ...}, ...}}``. The gateway
+    uses the weekly fraction to route to the least-used key and to enforce a
+    rolling daily cap. Results are cached per-key for USAGE_POLL_SECONDS so we
+    don't hit the upstream on every request. On any error the cached value is
+    left unchanged (stale data is safer than no data) and None is returned for
+    a never-seen key. Key text is never logged.
+    """
+
+    def __init__(self, config, clock=time.monotonic, opener=urlopen):
+        self.config = config
+        self._clock = clock
+        self._opener = opener
+        self._lock = threading.Lock()
+        # index -> {"usage": float|None, "fetched_at": float|None}
+        self._cache = {}
+
+    def _fetch(self, key):
+        request = Request(
+            self.config.ollama_base_url + "/api/usage",
+            method="GET",
+            headers={
+                "Authorization": "Bearer " + key,
+                "Accept": "application/json",
+                "User-Agent": "ollama-claude-desktop-gateway/1.0",
+            },
+        )
+        with self._opener(request, timeout=getattr(self.config, "request_timeout", 10)) as response:
+            payload = json.load(response)
+        weekly = (payload or {}).get("limits", {}).get("weekly", {})
+        usage = weekly.get("usage")
+        if isinstance(usage, (int, float)):
+            return float(usage)
+        return None
+
+    def get(self, index, key):
+        """Return the cached weekly usage fraction for a key, refreshing if stale.
+
+        Returns None if usage has never been successfully fetched for this key
+        (e.g. upstream unreachable). Errors never raise: routing falls back to
+        the least-used known value or to round-robin if all are unknown.
+        """
+        now = self._clock()
+        poll = getattr(self.config, "usage_poll_seconds", 60)
+        with self._lock:
+            entry = self._cache.get(index)
+            fresh = (
+                entry is not None
+                and entry.get("fetched_at") is not None
+                and now - entry["fetched_at"] < poll
+            )
+            if fresh:
+                return entry.get("usage")
+        # Fetch outside the lock so concurrent fetches of different keys don't
+        # serialize; a per-key race just re-fetches harmlessly.
+        try:
+            usage = self._fetch(key)
+        except Exception:
+            return entry.get("usage") if entry else None
+        with self._lock:
+            self._cache[index] = {"usage": usage, "fetched_at": now}
+        return usage
+
+    def snapshot(self):
+        with self._lock:
+            return {
+                index: dict(entry) for index, entry in self._cache.items()
+            }
 
 
 class OllamaClient:
@@ -727,14 +1129,19 @@ def all_exhausted_error():
 
 
 class GatewayApp:
-    def __init__(self, config, client=None):
+    def __init__(self, config, client=None, usage_client=None, reset_anchor=None):
         self.config = config
-        self.pool = KeyPool(config)
+        self.usage_client = usage_client or UsageClient(config)
+        self.reset_anchor = reset_anchor or ResetAnchor(config)
+        self.pool = KeyPool(
+            config, usage_client=self.usage_client, reset_anchor=self.reset_anchor
+        )
         self.client = client or OllamaClient(config)
         self.registry = ModelRegistry(self.client, config, self.pool)
 
     def with_rotation(self, fn):
         self.pool.revive_expired()
+        self.pool.refresh_usage()
         attempts = 0
         while attempts < self.pool.size():
             index, key = self.pool.acquire()
@@ -861,6 +1268,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
             self._require_auth()
             if path == "/keys":
+                self._json(HTTPStatus.OK, self.app.pool.snapshot())
+                return
+            if path == "/usage":
+                self.app.pool.refresh_usage()
                 self._json(HTTPStatus.OK, self.app.pool.snapshot())
                 return
             if path == "/v1/models":

@@ -103,6 +103,9 @@ class Config:
         self.usage_min_sample_gap_seconds = int(
             os.getenv("USAGE_MIN_SAMPLE_GAP_SECONDS", "30")
         )
+        # The daily cap resets at local midnight (not a rolling 24h window).
+        # DAILY_RESET_TZ is an IANA timezone name; empty = system local tz.
+        self.daily_reset_tz = os.getenv("DAILY_RESET_TZ", "")
         self.daily_usage_window_seconds = int(
             os.getenv("DAILY_USAGE_WINDOW_SECONDS", str(24 * 3600))
         )
@@ -120,6 +123,12 @@ class Config:
         self.samples_file = os.getenv(
             "OLLAMA_SAMPLES_FILE",
             os.path.expanduser("~/.ollama-gateway/usage-samples.json"),
+        )
+        # Per-key daily baseline (weekly_usage at last local midnight) so the
+        # daily cap resets at local midnight instead of a rolling 24h window.
+        self.baseline_file = os.getenv(
+            "OLLAMA_BASELINE_FILE",
+            os.path.expanduser("~/.ollama-gateway/daily-baseline.json"),
         )
         self.dynamic_cap_min = float(os.getenv("DYNAMIC_CAP_MIN", "0.02"))
         self.dynamic_cap_max = float(os.getenv("DYNAMIC_CAP_MAX", "0.5"))
@@ -334,12 +343,21 @@ class KeyPool:
         # Persisted to samples_file so a restart doesn't zero the "today" bar.
         self.usage_samples = {i: [] for i in range(len(self.keys))}
         self._load_samples()
+        # Per-key daily baseline for the midnight-reset model:
+        # index -> {"date": "YYYY-MM-DD" (local), "usage": <weekly_usage at last midnight>}
+        # daily_delta = current_usage - baseline.usage; resets to 0 at local midnight.
+        # Persisted alongside samples (same file) so restarts preserve it.
+        self.daily_baseline = {i: None for i in range(len(self.keys))}
+        self._load_baseline()
         # Per-key daily-cap lock: index -> clock time the cap was hit, or None.
         # (Process-lifetime; not persisted — a restart clears a daily cap, which
-        # is safe because the persisted samples will re-trigger it if needed.)
+        # is safe because the persisted baseline will re-trigger it if needed.)
         self.daily_capped_at = {i: None for i in range(len(self.keys))}
         # Last computed per-key dynamic cap (for snapshot visibility).
         self.dynamic_cap = {i: None for i in range(len(self.keys))}
+        # Latest known weekly_usage per key (for snapshot, since refresh_usage
+        # no longer relies on rolling samples for the cap).
+        self.latest_usage = {i: None for i in range(len(self.keys))}
         self._lock = threading.Lock()
         if not self.keys:
             raise GatewayError(
@@ -416,6 +434,75 @@ class KeyPool:
         except OSError:
             pass  # never let a write failure break routing
 
+    # ---- daily baseline (midnight-reset model) ----
+
+    def _tz(self):
+        """The timezone for daily-cap midnight reset (config or system local)."""
+        import datetime as _dt
+        name = getattr(self.config, "daily_reset_tz", "") or ""
+        if name:
+            try:
+                import zoneinfo
+                return zoneinfo.ZoneInfo(name)
+            except Exception:
+                pass
+        return _dt.datetime.now().astimezone().tzinfo  # system local
+
+    def _local_date(self, wall_epoch):
+        """YYYY-MM-DD of wall_epoch in the configured tz (e.g. '2026-08-18')."""
+        import datetime as _dt
+        return _dt.datetime.fromtimestamp(wall_epoch, self._tz()).strftime("%Y-%m-%d")
+
+    def _next_midnight_epoch(self, wall_epoch):
+        """Epoch of the next local midnight after wall_epoch."""
+        import datetime as _dt
+        tz = self._tz()
+        now_local = _dt.datetime.fromtimestamp(wall_epoch, tz)
+        midnight = (now_local + _dt.timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        return midnight.timestamp()
+
+    def _load_baseline(self):
+        """Load persisted daily baselines: {index: {"date":..., "usage":...}}."""
+        path = getattr(self.config, "baseline_file", None)
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle) or {}
+        except (OSError, ValueError):
+            return
+        today = self._local_date(self._wall_clock())
+        for k, v in raw.items():
+            try:
+                idx = int(k)
+            except (TypeError, ValueError):
+                continue
+            if idx not in self.daily_baseline:
+                continue
+            if not isinstance(v, dict):
+                continue
+            # Drop a baseline whose date is not today (stale from a past day);
+            # refresh_usage will re-seed it from the current usage.
+            if v.get("date") != today:
+                continue
+            self.daily_baseline[idx] = {"date": v.get("date"), "usage": v.get("usage")}
+
+    def _save_baseline(self):
+        """Persist the current daily baselines (called under self._lock)."""
+        path = getattr(self.config, "baseline_file", None)
+        if not path:
+            return
+        out = {str(i): v for i, v in self.daily_baseline.items() if v is not None}
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(out, handle)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
     def size(self):
         return len(self.keys)
 
@@ -462,26 +549,25 @@ class KeyPool:
         return max(cap_min, min(cap_max, cap))
 
     def refresh_usage(self):
-        """Pull each key's weekly usage fraction and update rolling samples.
+        """Pull each key's weekly usage and update the daily-cap state.
 
-        Fetches happen outside the pool lock (UsageClient is internally
-        thread-safe). For each key with a fresh usage value we append a
-        (now, usage) sample, drop samples older than DAILY_USAGE_WINDOW_SECONDS,
-        and compute the 24h delta = latest - oldest-in-window. A key whose delta
-        exceeds its DYNAMIC daily cap is marked daily-capped (locked). A
-        daily-capped key is unlocked once its rolling delta has fallen back
-        under the (current) cap. Each fetched usage is also fed to the
-        ResetAnchor so the per-key reset time can self-correct. Usage-fetch
-        failures are swallowed (UsageClient returns the last cached value or
-        None), so a flaky upstream never breaks routing.
+        The daily cap uses a MIDNIGHT-RESET model: each key has a daily baseline
+        (its weekly_usage at last local midnight), and daily_delta = current_usage
+        - baseline. The delta resets to 0 at local midnight (when the date
+        changes), not on a rolling 24h window. A key is daily-capped (hard-locked
+        from routing) when its daily_delta >= its dynamic cap (remaining /
+        days_left). A weekly rolloff (usage drops below baseline) re-seeds the
+        baseline. Each fetched usage is also fed to the ResetAnchor so the
+        per-key weekly reset time can self-correct. Usage-fetch failures are
+        swallowed (UsageClient returns the last cached value or None), so a
+        flaky upstream never breaks routing.
         """
         if self.usage_client is None:
             return
         now = self._clock()
-        wall_now = self._wall_clock()  # persisted-sample timestamps (survive restart)
-        window = getattr(self.config, "daily_usage_window_seconds", 24 * 3600)
-        # Fetch each key's usage outside the lock; failures yield None and the
-        # pool simply keeps whatever samples it already had for that key.
+        wall_now = self._wall_clock()
+        today = self._local_date(wall_now)
+        # Fetch each key's usage outside the lock; failures yield None.
         fetched = {}
         for index in range(len(self.keys)):
             fetched[index] = self.usage_client.get(index, self.keys[index])
@@ -490,53 +576,35 @@ class KeyPool:
                 if usage is None:
                     continue
                 # Compute this cycle's cap BEFORE feeding the anchor, so the cap
-                # reflects the current (pre-correction) reset time. observe()
-                # may then self-correct the anchor for the NEXT cycle.
+                # reflects the current (pre-correction) reset time.
                 cap = self._dynamic_cap_for(index, usage)
                 self.dynamic_cap[index] = cap
-                samples = self.usage_samples[index]
-                # Detect a weekly rolloff/reset: usage dropped below the last
-                # sample. Clear samples so "today" restarts at 0 and the delta
-                # never goes negative. (The reset anchor's observe() also
-                # reacts, but the sample window must be reset independently.)
-                if samples and usage < samples[-1][1] - 0.005:
-                    samples.clear()
+                self.latest_usage[index] = usage
+                # Daily baseline: re-seed on a new local day, or first-ever, or
+                # on a weekly rolloff (usage dropped well below the baseline).
+                baseline = self.daily_baseline[index]
+                need_reseed = (
+                    baseline is None
+                    or baseline.get("date") != today
+                    or (isinstance(baseline.get("usage"), (int, float))
+                        and usage < baseline["usage"] - 0.005)
+                )
+                if need_reseed:
+                    self.daily_baseline[index] = {"date": today, "usage": usage}
                     self.daily_capped_at[index] = None
-                # Dedup + coalesce: skip appending if usage is unchanged from
-                # the last sample, or if the last sample is too recent (< min
-                # gap). This prevents the statusbar's 5s polls from spamming
-                # dozens of identical samples into the file.
-                min_sample_gap = getattr(self.config, "usage_min_sample_gap_seconds", 30)
-                append = True
-                if samples:
-                    last_t, last_u = samples[-1]
-                    if last_u == usage:
-                        append = False  # unchanged -> no new sample
-                    elif wall_now - last_t < min_sample_gap:
-                        # changed, but too recent -> replace the last sample
-                        # rather than append, so we keep resolution without spam.
-                        samples[-1] = (wall_now, usage)
-                        append = False
-                if append:
-                    samples.append((wall_now, usage))
-                cutoff = wall_now - window
-                while samples and samples[0][0] < cutoff:
-                    samples.pop(0)
-                capped = self.daily_capped_at[index] is not None
-                if not capped and len(samples) >= 2:
-                    delta = max(0.0, samples[-1][1] - samples[0][1])
-                    if delta >= cap:
+                    baseline = self.daily_baseline[index]
+                # daily_delta = how much spent since local midnight.
+                base_usage = baseline["usage"] if isinstance(baseline.get("usage"), (int, float)) else usage
+                delta = max(0.0, usage - base_usage)
+                # Hard cap: lock the key if today's spend exceeds the daily cap.
+                if delta >= cap:
+                    if self.daily_capped_at[index] is None:
                         self.daily_capped_at[index] = now
-                elif capped:
-                    # Re-evaluate: if the rolling delta has fallen back under
-                    # the current cap, the oldest over-cap sample has aged out.
-                    if len(samples) >= 2:
-                        delta = max(0.0, samples[-1][1] - samples[0][1])
-                        if delta < cap:
-                            self.daily_capped_at[index] = None
-                    elif not samples:
-                        self.daily_capped_at[index] = None
-            self._save_samples()  # persist so a restart keeps the "today" bar
+                else:
+                    # Under cap for today -> unlock (midnight reset cleared it
+                    # above, but also recover if usage somehow dropped).
+                    self.daily_capped_at[index] = None
+            self._save_baseline()
         # Feed the reset anchor (wall-clock self-correction) AFTER cap
         # computation so this cycle's cap used the pre-correction anchor.
         if self.reset_anchor is not None:
@@ -564,10 +632,10 @@ class KeyPool:
         so load spreads across accounts). Ties break to the lowest index. Keys
         whose usage is unknown (never fetched / upstream down) are treated as
         having usage +inf so known-usage keys are preferred but an unknown key
-        is still usable if it's the only active one. If every active key is
-        daily-capped, fall back to the least-used active key anyway (a capped
-        key is better than no key — Ollama will still serve until the weekly
-        limit truly hits, at which point exhaustion failover takes over).
+        is still usable if it's the only active one. Daily-capped keys are HARD-
+        BLOCKED: if every active key is daily-capped, return (None, None) so
+        with_rotation raises 503 — the cap actually enforces pacing rather than
+        falling back to a capped key (which would let users overspend a day).
         Capturing the index under the lock lets callers mark exactly the key
         they used even if another thread changes state before they finish.
         """
@@ -580,12 +648,16 @@ class KeyPool:
             if not active:
                 return None, None
             uncapped = [i for i in active if not self._is_daily_capped(i)]
-            pool_to_consider = uncapped if uncapped else active
+            if not uncapped:
+                # All active keys are daily-capped: hard-block (503) rather than
+                # serve a capped key. The caller (with_rotation) surfaces this.
+                return None, None
             usage_of = {}
-            for i in pool_to_consider:
-                samples = self.usage_samples.get(i) or []
-                usage_of[i] = samples[-1][1] if samples else float("inf")
-            best = min(pool_to_consider, key=lambda i: (usage_of[i], i))
+            for i in uncapped:
+                base = self.daily_baseline.get(i) or {}
+                latest = base.get("usage")
+                usage_of[i] = latest if isinstance(latest, (int, float)) else float("inf")
+            best = min(uncapped, key=lambda i: (usage_of[i], i))
             return best, self.keys[best]
 
     def mark_exhausted(self, index, error):
@@ -614,22 +686,24 @@ class KeyPool:
             return all(record["status"] != "active" for record in self.state)
 
     def snapshot(self):
+        import math as _math
         with self._lock:
             cooldown = self.config.key_cooldown_seconds
-            window = getattr(self.config, "daily_usage_window_seconds", 24 * 3600)
             fallback_cap = getattr(self.config, "max_daily_usage_fraction", 0.14)
+            wall_now = self._wall_clock()
             out = []
             for index, record in enumerate(self.state):
                 cooldown_until = None
                 if record["status"] == "exhausted" and record["exhausted_at"] is not None and cooldown > 0:
                     cooldown_until = record["exhausted_at"] + cooldown
-                samples = self.usage_samples.get(index) or []
-                weekly_usage = samples[-1][1] if samples else None
-                delta_24h = None
-                if len(samples) >= 2:
-                    delta_24h = max(0.0, samples[-1][1] - samples[0][1])
+                weekly_usage = self.latest_usage.get(index)
                 capped_at = self.daily_capped_at.get(index)
-                # Dynamic-cap view: days_left, remaining, the live cap, reset time.
+                # daily delta = usage now - baseline (since local midnight)
+                delta = None
+                base = self.daily_baseline.get(index) or {}
+                base_u = base.get("usage")
+                if weekly_usage is not None and isinstance(base_u, (int, float)):
+                    delta = max(0.0, weekly_usage - base_u)
                 days_left = None
                 reset_at = None
                 remaining = None
@@ -641,6 +715,25 @@ class KeyPool:
                 dyn_cap = self.dynamic_cap.get(index)
                 if dyn_cap is None:
                     dyn_cap = fallback_cap
+                # Hours until the daily cap resets (next local midnight).
+                hours_until_daily = None
+                try:
+                    hours_until_daily = round(
+                        (self._next_midnight_epoch(wall_now) - wall_now) / 3600.0, 1
+                    )
+                except Exception:
+                    pass
+                # Hours until the weekly reset (from the reset anchor).
+                hours_until_weekly = None
+                if reset_at is not None:
+                    try:
+                        weekly_epoch = _parse_iso_utc(reset_at)
+                        if weekly_epoch is not None:
+                            hours_until_weekly = round(
+                                max(0.0, (weekly_epoch - wall_now) / 3600.0), 1
+                            )
+                    except Exception:
+                        pass
                 out.append(
                     {
                         "index": index,
@@ -651,13 +744,14 @@ class KeyPool:
                         "last_error": record["last_error"],
                         "weekly_usage": weekly_usage,
                         "remaining": remaining,
-                        "daily_usage_delta": delta_24h,
+                        "daily_usage_delta": delta,
                         "daily_capped": capped_at is not None,
                         "daily_capped_at": capped_at,
                         "daily_cap": dyn_cap,
                         "days_left": days_left,
                         "reset_at": reset_at,
-                        "daily_window_seconds": window,
+                        "hours_until_daily_reset": hours_until_daily,
+                        "hours_until_weekly_reset": hours_until_weekly,
                     }
                 )
             return {"total": len(out), "active_index": self.active_index, "keys": out}
@@ -676,6 +770,8 @@ class KeyPool:
                     self.usage_samples[len(self.keys) - 1] = []
                     self.daily_capped_at[len(self.keys) - 1] = None
                     self.dynamic_cap[len(self.keys) - 1] = None
+                    self.daily_baseline[len(self.keys) - 1] = None
+                    self.latest_usage[len(self.keys) - 1] = None
                     existing.add(key)
 
 

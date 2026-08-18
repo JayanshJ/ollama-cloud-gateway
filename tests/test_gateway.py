@@ -29,6 +29,8 @@ class TestConfig:
     max_daily_usage_fraction = 0.14
     resets_file = ""  # tests that need anchors pass a temp file per-test
     samples_file = ""  # no persistence by default; per-test tmp file when needed
+    baseline_file = ""  # daily-baseline persistence (per-test tmp when needed)
+    daily_reset_tz = ""  # empty = system local tz
     dynamic_cap_min = 0.02
     dynamic_cap_max = 0.5
     reset_auto_advance = True
@@ -376,6 +378,8 @@ class RotationAppMixin:
         cfg.max_daily_usage_fraction = 0.14
         cfg.resets_file = ""  # no anchor by default -> fixed fallback cap
         cfg.samples_file = ""  # no persistence in rotation tests
+        cfg.baseline_file = ""
+        cfg.daily_reset_tz = ""
         cfg.dynamic_cap_min = 0.02
         cfg.dynamic_cap_max = 0.5
         cfg.reset_auto_advance = True
@@ -707,9 +711,10 @@ class UsageRotationTests(unittest.TestCase):
         self.assertFalse(pool.snapshot()["keys"][0]["daily_capped"])
         os.unlink(pool._path)
 
-    def test_all_keys_capped_falls_back_to_least_used_anyway(self):
-        # cap both, ensure acquire still returns a key (better than none; Ollama
-        # will still serve until the true weekly limit, then exhaustion fails over)
+    def test_all_keys_capped_hard_blocks(self):
+        # NEW behavior: when all active keys are daily-capped, acquire returns
+        # (None, None) so with_rotation raises 503 — the cap actually enforces
+        # pacing instead of falling back to a capped key.
         times = [1000.0]
 
         def fake_clock():
@@ -726,8 +731,8 @@ class UsageRotationTests(unittest.TestCase):
         self.assertTrue(snap["keys"][0]["daily_capped"])
         self.assertTrue(snap["keys"][1]["daily_capped"])
         index, key = pool.acquire()
-        self.assertIsNotNone(key)  # did not return (None, None)
-        self.assertEqual(index, 0)  # least-used (0.20 < 0.40)
+        self.assertIsNone(key)  # hard-block: no key served when all capped
+        self.assertIsNone(index)
         os.unlink(pool._path)
 
     def test_usage_fetch_failure_does_not_break_routing_over_http(self):
@@ -807,6 +812,9 @@ class DynamicCapTests(unittest.TestCase):
         cfg.daily_usage_window_seconds = window
         cfg.max_daily_usage_fraction = fallback
         cfg.resets_file = resets_path
+        cfg.samples_file = ""
+        cfg.baseline_file = ""
+        cfg.daily_reset_tz = ""
         cfg.dynamic_cap_min = cap_min
         cfg.dynamic_cap_max = cap_max
         cfg.reset_auto_advance = auto_advance
@@ -993,94 +1001,122 @@ class DynamicCapTests(unittest.TestCase):
 
     def test_daily_usage_samples_survive_restart(self):
         # The "today" counter (daily_usage_delta) must survive a gateway restart.
-        # Build a pool with persistence, accumulate usage, then construct a fresh
-        # pool pointing at the same samples_file (simulating a restart) and
-        # confirm the samples + delta are preserved.
+        # Build a pool with baseline persistence, accumulate usage, then
+        # construct a fresh pool reading the same baseline_file (simulating a
+        # restart) and confirm the baseline + delta are preserved.
         fd, path = tempfile.mkstemp(suffix=".txt")
         with os.fdopen(fd, "w") as h:
             h.write("aaa\nbbb\n")
-        fd2, samples_path = tempfile.mkstemp(suffix=".json")
-        os.close(fd2)
+        fd2, samples_path = tempfile.mkstemp(suffix=".json"); os.close(fd2)
         fd3, resets_path = tempfile.mkstemp(suffix=".json")
         with os.fdopen(fd3, "w") as h:
             json.dump({"0": _iso_days_ahead(1786387200.0, 6),
                        "1": _iso_days_ahead(1786387200.0, 6)}, h)
+        fd4, baseline_path = tempfile.mkstemp(suffix=".json"); os.close(fd4)
         wall = [1786387200.0]
         cfg = gateway.Config.__new__(gateway.Config)
         cfg.keys_file = path; cfg.ollama_api_key = ""; cfg.key_cooldown_seconds = 3600
         cfg.usage_poll_seconds = 60; cfg.daily_usage_window_seconds = 24 * 3600
         cfg.max_daily_usage_fraction = 0.14; cfg.resets_file = resets_path
-        cfg.samples_file = samples_path; cfg.dynamic_cap_min = 0.02
+        cfg.samples_file = samples_path; cfg.baseline_file = baseline_path
+        cfg.daily_reset_tz = ""; cfg.dynamic_cap_min = 0.02
         cfg.dynamic_cap_max = 0.5; cfg.reset_auto_advance = True
         usage = FakeUsageClient({0: 0.10, 1: 0.10})
         anchor = gateway.ResetAnchor(cfg, clock=lambda: wall[0])
         pool = gateway.KeyPool(cfg, usage_client=usage, reset_anchor=anchor,
                                clock=lambda: wall[0], wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        usage.mapping[0] = 0.18  # +0.08 "today"
-        usage.mapping[1] = 0.15  # +0.05 "today"
+        pool.refresh_usage()  # seeds baseline at 0.10/0.10
+        usage.mapping[0] = 0.18  # +0.08 today
+        usage.mapping[1] = 0.15  # +0.05 today
         wall[0] += 3600
         pool.refresh_usage()
         before = pool.snapshot()
         self.assertAlmostEqual(before["keys"][0]["daily_usage_delta"], 0.08, places=3)
-        # Simulate a restart: brand-new KeyPool reading the same samples_file.
-        wall[0] += 60  # one minute later
+        # Simulate a restart: brand-new KeyPool reading the same baseline_file.
+        wall[0] += 60  # one minute later, same calendar day
         anchor2 = gateway.ResetAnchor(cfg, clock=lambda: wall[0])
         pool2 = gateway.KeyPool(cfg, usage_client=FakeUsageClient(usage.mapping),
                                 reset_anchor=anchor2,
                                 clock=lambda: wall[0], wall_clock=lambda: wall[0])
+        pool2.refresh_usage()  # populate latest_usage; baseline already loaded
         after = pool2.snapshot()
-        # Samples reloaded -> daily_delta preserved across the "restart"
+        # Baseline reloaded -> daily_delta preserved across the "restart"
         self.assertAlmostEqual(after["keys"][0]["daily_usage_delta"], 0.08, places=3)
         self.assertAlmostEqual(after["keys"][1]["daily_usage_delta"], 0.05, places=3)
         os.unlink(path); os.unlink(samples_path); os.unlink(resets_path)
+        if os.path.exists(baseline_path): os.unlink(baseline_path)
 
-    def test_unchanged_usage_does_not_spam_samples(self):
-        # Repeated refreshes with the same usage must not append duplicate
-        # samples (the statusbar polls /usage every 5s).
+    def test_daily_delta_resets_at_local_midnight(self):
+        # A new calendar day -> baseline re-seeds to current usage, delta -> 0.
         wall = [1786387200.0]
         pool = self._pool(["aaa"], {0: 0.20}, resets={0: _iso_days_ahead(wall[0], 6)},
                           wall_clock=lambda: wall[0])
-        for _ in range(10):
-            pool.refresh_usage()
-            wall[0] += 5  # 5s apart, like the statusbar
-        snap = pool.snapshot()
-        # Only one sample (all identical) -> delta None (no delta yet), no spam.
-        self.assertEqual(len(pool.usage_samples[0]), 1)
-        self.assertIsNone(snap["keys"][0]["daily_usage_delta"])
-        self._cleanup(pool)
-
-    def test_samples_coalesce_within_min_gap(self):
-        # Usage changes but within min_sample_gap -> replace last sample, don't
-        # append (keeps resolution without spam).
-        wall = [1786387200.0]
-        pool = self._pool(["aaa"], {0: 0.20}, resets={0: _iso_days_ahead(wall[0], 6)},
-                          wall_clock=lambda: wall[0])
-        pool.refresh_usage()               # (t0, 0.20)
-        pool._usage.mapping[0] = 0.22
-        wall[0] += 10                      # 10s < 30s gap -> replace, not append
+        pool.refresh_usage()                 # baseline 0.20
+        pool._usage.mapping[0] = 0.35         # +0.15 today
+        wall[0] += 3 * 3600                  # 3h later, same day
         pool.refresh_usage()
-        self.assertEqual(len(pool.usage_samples[0]), 1)  # replaced, not 2
-        self.assertIsNone(pool.snapshot()["keys"][0]["daily_usage_delta"])  # one sample
+        self.assertAlmostEqual(pool.snapshot()["keys"][0]["daily_usage_delta"], 0.15, places=3)
+        # Advance past local midnight (next calendar day). First refresh of the
+        # new day seeds the baseline at the current usage (0.35), delta = 0.
+        wall[0] += 26 * 3600
+        pool.refresh_usage()
+        self.assertAlmostEqual(pool.snapshot()["keys"][0]["daily_usage_delta"], 0.0, places=3)
+        # Now spend a bit on the new day -> delta reflects only new-day spend.
+        pool._usage.mapping[0] = 0.36
+        wall[0] += 60
+        pool.refresh_usage()
+        snap = pool.snapshot()
+        self.assertAlmostEqual(snap["keys"][0]["daily_usage_delta"], 0.01, places=3)
         self._cleanup(pool)
 
-    def test_rolloff_clears_samples_and_delta_not_negative(self):
-        # usage drops (weekly reset) -> samples cleared, delta never negative.
+    def test_hard_cap_blocks_key_when_delta_exceeds_cap(self):
+        # delta >= cap -> key is daily_capped and acquire skips it.
+        # No reset anchor -> cap falls back to MAX_DAILY_USAGE_FRACTION (0.02).
+        wall = [1786387200.0]
+        pool = self._pool(["aaa", "bbb"], {0: 0.10, 1: 0.10},
+                          fallback=0.02, wall_clock=lambda: wall[0])
+        pool.refresh_usage()  # baseline 0.10/0.10, cap = 0.02
+        pool._usage.mapping[0] = 0.20  # +0.10 > 0.02 cap -> capped
+        pool._usage.mapping[1] = 0.11  # +0.01 < 0.02 -> not capped
+        wall[0] += 60
+        pool.refresh_usage()
+        snap = pool.snapshot()
+        self.assertTrue(snap["keys"][0]["daily_capped"])
+        self.assertFalse(snap["keys"][1]["daily_capped"])
+        index, _ = pool.acquire()
+        self.assertEqual(index, 1)  # routes to the uncapped key
+        self._cleanup(pool)
+
+    def test_rolloff_reseeds_baseline_and_delta_not_negative(self):
+        # weekly usage drops (rolloff) -> baseline re-seeds, delta never negative.
         wall = [1786387200.0]
         pool = self._pool(["aaa"], {0: 0.40}, resets={0: _iso_days_ahead(wall[0], 6)},
                           wall_clock=lambda: wall[0])
-        pool.refresh_usage()
-        pool._usage.mapping[0] = 0.50
-        wall[0] += 100
-        pool.refresh_usage()
+        pool.refresh_usage()  # baseline 0.40
+        pool._usage.mapping[0] = 0.50; wall[0] += 100; pool.refresh_usage()
         self.assertGreater(pool.snapshot()["keys"][0]["daily_usage_delta"], 0.0)
-        # Now a rolloff: usage drops back to 0.10
-        pool._usage.mapping[0] = 0.10
-        wall[0] += 100
+        # Rolloff: usage drops well below baseline
+        pool._usage.mapping[0] = 0.10; wall[0] += 100; pool.refresh_usage()
+        snap = pool.snapshot()
+        self.assertAlmostEqual(snap["keys"][0]["daily_usage_delta"], 0.0, places=3)  # re-seeded
+        self._cleanup(pool)
+
+    def test_snapshot_exposes_hours_until_reset(self):
+        # /usage should include hours_until_daily_reset and hours_until_weekly_reset.
+        wall = [1786387200.0]
+        pool = self._pool(["aaa"], {0: 0.20}, resets={0: _iso_days_ahead(wall[0], 6)},
+                          wall_clock=lambda: wall[0])
         pool.refresh_usage()
         snap = pool.snapshot()
-        self.assertEqual(len(pool.usage_samples[0]), 1)  # cleared, fresh start
-        self.assertIsNone(snap["keys"][0]["daily_usage_delta"])  # not negative; one sample
+        k = snap["keys"][0]
+        self.assertIsNotNone(k["hours_until_daily_reset"])
+        self.assertIsNotNone(k["hours_until_weekly_reset"])
+        # Weekly reset is ~6 days away -> ~144 hours (ceil of 6 days).
+        self.assertGreater(k["hours_until_weekly_reset"], 120)
+        self.assertLess(k["hours_until_weekly_reset"], 170)
+        # Daily reset is within the next 24h.
+        self.assertGreater(k["hours_until_daily_reset"], 0)
+        self.assertLessEqual(k["hours_until_daily_reset"], 24)
         self._cleanup(pool)
 
 

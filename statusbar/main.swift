@@ -209,9 +209,20 @@ final class KeyPanelView: NSView {
                       valueText: "\(todayPct)%", ratio: todayRatio, tint: tint, y: 18)
         }
 
-        // Resets-in line
-        if let dl = data.daysLeft {
-            let resets = NSTextField(labelWithString: "Resets in \(dl)d")
+        // Reset-timers footer: "Daily resets in Xh · Weekly in Yh" (or days
+        // when the gateway only provides daysLeft). Shows hours-until-reset so
+        // the user knows when the cap/limit clears.
+        var footerParts: [String] = []
+        if let hd = data.hoursUntilDailyReset {
+            footerParts.append("Daily resets in \(formatHours(hd))")
+        } else if let dl = data.daysLeft {
+            footerParts.append("Resets in \(dl)d")
+        }
+        if let hw = data.hoursUntilWeeklyReset {
+            footerParts.append("Weekly in \(formatHours(hw))")
+        }
+        if !footerParts.isEmpty {
+            let resets = NSTextField(labelWithString: footerParts.joined(separator: " · "))
             resets.font = NSFont.systemFont(ofSize: 11)
             resets.textColor = NSColor.tertiaryLabelColor
             resets.frame = NSRect(x: padX, y: 2, width: bounds.width - 2 * padX, height: 14)

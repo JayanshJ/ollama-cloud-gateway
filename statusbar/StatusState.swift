@@ -16,6 +16,8 @@ struct KeyInfo: Decodable, Equatable {
     let dailyCap: Double?
     let daysLeft: Int?
     let resetAt: String?
+    let hoursUntilDailyReset: Double?
+    let hoursUntilWeeklyReset: Double?
 
     enum CodingKeys: String, CodingKey {
         case index, status, active
@@ -28,6 +30,8 @@ struct KeyInfo: Decodable, Equatable {
         case dailyCap = "daily_cap"
         case daysLeft = "days_left"
         case resetAt = "reset_at"
+        case hoursUntilDailyReset = "hours_until_daily_reset"
+        case hoursUntilWeeklyReset = "hours_until_weekly_reset"
     }
 
     // Backward-compatible defaults so decoding an older /keys payload (without
@@ -37,13 +41,17 @@ struct KeyInfo: Decodable, Equatable {
          lastError: LastError? = nil,
          weeklyUsage: Double? = nil, dailyUsageDelta: Double? = nil,
          dailyCapped: Bool? = nil, dailyCap: Double? = nil,
-         daysLeft: Int? = nil, resetAt: String? = nil) {
+         daysLeft: Int? = nil, resetAt: String? = nil,
+         hoursUntilDailyReset: Double? = nil,
+         hoursUntilWeeklyReset: Double? = nil) {
         self.index = index; self.status = status; self.active = active
         self.exhaustedAt = exhaustedAt; self.cooldownUntil = cooldownUntil
         self.lastError = lastError
         self.weeklyUsage = weeklyUsage; self.dailyUsageDelta = dailyUsageDelta
         self.dailyCapped = dailyCapped; self.dailyCap = dailyCap
         self.daysLeft = daysLeft; self.resetAt = resetAt
+        self.hoursUntilDailyReset = hoursUntilDailyReset
+        self.hoursUntilWeeklyReset = hoursUntilWeeklyReset
     }
 
     init(from decoder: Decoder) throws {
@@ -60,7 +68,9 @@ struct KeyInfo: Decodable, Equatable {
             dailyCapped: try c.decodeIfPresent(Bool.self, forKey: .dailyCapped),
             dailyCap: try c.decodeIfPresent(Double.self, forKey: .dailyCap),
             daysLeft: try c.decodeIfPresent(Int.self, forKey: .daysLeft),
-            resetAt: try c.decodeIfPresent(String.self, forKey: .resetAt)
+            resetAt: try c.decodeIfPresent(String.self, forKey: .resetAt),
+            hoursUntilDailyReset: try c.decodeIfPresent(Double.self, forKey: .hoursUntilDailyReset),
+            hoursUntilWeeklyReset: try c.decodeIfPresent(Double.self, forKey: .hoursUntilWeeklyReset)
         )
     }
 }
@@ -117,6 +127,15 @@ func formatCooldown(_ seconds: Double) -> String {
     return String(format: "%dm%02ds", m, s)
 }
 
+/// Format an hours value compactly: <24h -> "Xh", >=24h -> "Xd Yh".
+func formatHours(_ hours: Double) -> String {
+    let h = max(0, Int(hours.rounded()))
+    if h < 24 { return "\(h)h" }
+    let d = h / 24
+    let rem = h % 24
+    return rem == 0 ? "\(d)d" : "\(d)d \(rem)h"
+}
+
 func truncate(_ s: String, _ n: Int) -> String {
     s.count <= n ? s : String(s.prefix(n - 1)) + "…"
 }
@@ -159,6 +178,8 @@ struct KeyViewData: Equatable {
     let capped: Bool
     let errorText: String?         // non-nil if the key has an error to show
     let cooldownSec: Int?          // seconds of cooldown remaining (if exhausted)
+    let hoursUntilDailyReset: Double?   // until local midnight
+    let hoursUntilWeeklyReset: Double?  // until weekly limit reset
 }
 
 /// Build structured view data for a key. nil optional fields mean "unknown".
@@ -191,7 +212,9 @@ func viewDataForKey(_ k: KeyInfo, now: Double) -> KeyViewData {
         index: k.index, isActive: k.active, status: k.status,
         weeklyPct: weeklyPct, daysLeft: daysLeft, dailyCapPct: dailyCapPct,
         todayPct: todayPct, todayRatio: todayRatio,
-        capped: k.dailyCapped == true, errorText: errorText, cooldownSec: cooldown
+        capped: k.dailyCapped == true, errorText: errorText, cooldownSec: cooldown,
+        hoursUntilDailyReset: k.hoursUntilDailyReset,
+        hoursUntilWeeklyReset: k.hoursUntilWeeklyReset
     )
 }
 

@@ -69,7 +69,7 @@ class FakeClient:
                 {"message": {"role": "assistant", "content": "", "thinking": "hidden"}, "done": False},
                 {"message": {"role": "assistant", "content": "hello "}, "done": False},
                 {"message": {"role": "assistant", "content": "stream"}, "done": False},
-                {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "eval_count": 2},
+                {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 7, "eval_count": 2},
             ]
         )
 
@@ -163,6 +163,10 @@ class GatewayHTTPTests(unittest.TestCase):
         self.assertIn("event: ping", text)
         self.assertIn('"type":"text_delta","text":"hello "', text)
         self.assertIn("event: message_stop", text)
+        # The final message_delta usage must include input_tokens (from
+        # prompt_eval_count), not just output_tokens.
+        self.assertIn('"input_tokens":7', text)
+        self.assertIn('"output_tokens":2', text)
 
 
 class TranslationTests(unittest.TestCase):

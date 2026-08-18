@@ -1669,7 +1669,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason(final_chunk, used_tool), "stop_sequence": None},
-                "usage": {"output_tokens": int(final_chunk.get("eval_count") or 0)},
+                # Ollama's final streaming chunk carries both counts; include
+                # input_tokens so clients (Claude Code's session usage) report
+                # input tokens instead of 0.
+                "usage": {
+                    "input_tokens": int(final_chunk.get("prompt_eval_count") or 0),
+                    "output_tokens": int(final_chunk.get("eval_count") or 0),
+                },
             },
         )
         self._sse("message_stop", {"type": "message_stop"})

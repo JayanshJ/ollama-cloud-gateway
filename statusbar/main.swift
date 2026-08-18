@@ -100,6 +100,16 @@ final class MenuController: NSObject, NSMenuDelegate {
         menu.addItem(head)
         menu.addItem(.separator())
 
+        // All-time token totals row (independent of gateway health). Shows
+        // even when down, as long as stats-cache.json is readable. Hidden
+        // when totals are nil (file missing/unreadable) so we never show 0/0.
+        if let t = cached.tokenTotals {
+            let tot = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            tot.view = TotalsView(input: t.inputTokens, output: t.outputTokens)
+            menu.addItem(tot)
+            menu.addItem(.separator())
+        }
+
         if let infos = cached.keyInfos {
             for (i, k) in infos.enumerated() {
                 let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -144,6 +154,33 @@ private extension NSFont {
         bold ? NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask)
              : self
     }
+}
+
+/// A single-row view showing all-time input/output token totals read from
+/// Claude Code's stats-cache.json. "Total used" on the left, compact
+/// "X in · Y out" on the right. Theme-aware.
+final class TotalsView: NSView {
+    init(input: Int64, output: Int64) {
+        let height: CGFloat = 26
+        let width: CGFloat = 340
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+
+        let padX: CGFloat = 16
+        let lab = NSTextField(labelWithString: "Total used")
+        lab.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        lab.textColor = NSColor.secondaryLabelColor
+        lab.frame = NSRect(x: padX, y: 6, width: 120, height: 14)
+        addSubview(lab)
+
+        let val = NSTextField(labelWithString:
+            "\(formatTokens(input)) in · \(formatTokens(output)) out")
+        val.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        val.textColor = NSColor.secondaryLabelColor
+        val.alignment = .right
+        val.frame = NSRect(x: bounds.maxX - padX - 180, y: 6, width: 180, height: 14)
+        addSubview(val)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
 /// A custom view rendering one key: name (bold if active), weekly usage bar,

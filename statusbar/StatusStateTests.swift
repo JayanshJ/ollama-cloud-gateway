@@ -154,6 +154,9 @@ QUOTED="has spaces"
         // --- daily bar + usage detail tests ---
         DailyBarTests.run()
 
+        // --- token totals (formatting, parsing, field population) ---
+        TokenTotalsTests.run()
+
         // --- viewDataForKey: structured fields for the custom renderer ---
         do {
             let k = key(0, "active", true, weeklyUsage: 0.20, dailyUsageDelta: 0.07,
@@ -195,6 +198,62 @@ QUOTED="has spaces"
             exit(1)
         }
         print("all tests passed")
+    }
+}
+
+// Token-totals tests: formatting + parsing stats-cache.json + the field
+// being populated on both up and down states (totals are independent of
+// gateway health).
+enum TokenTotalsTests {
+    static func run() {
+        // --- formatTokens: compact suffixes ---
+        assertEqual(formatTokens(0), "0", "fmt 0")
+        assertEqual(formatTokens(999), "999", "fmt 999")
+        assertEqual(formatTokens(1_000), "1k", "fmt 1k")
+        assertEqual(formatTokens(842_000), "842k", "fmt 842k")
+        assertEqual(formatTokens(17_926_775), "17.9M", "fmt 17.9M")
+        assertEqual(formatTokens(3_288_575_643), "3.29B", "fmt 3.29B")
+
+        // --- loadTokenTotals: parse a realistic stats-cache.json ---
+        // Sums inputTokens + cacheRead + cacheCreation across models.
+        let tmp = NSTemporaryDirectory() + "stats-cache-test-\(getpid()).json"
+        let json = """
+        {"version":5,"lastComputedDate":"2026-08-18","modelUsage":{
+          "glm-5.2":{"inputTokens":1000,"outputTokens":200,
+                     "cacheReadInputTokens":500,"cacheCreationInputTokens":300},
+          "claude-opus-4-8":{"inputTokens":2000,"outputTokens":400,
+                     "cacheReadInputTokens":1000,"cacheCreationInputTokens":600}
+        }}
+        """.data(using: .utf8)!
+        try? json.write(to: URL(fileURLWithPath: tmp))
+        let t = loadTokenTotals(statsPath: tmp)
+        assertTrue(t != nil, "totals parsed")
+        // input = (1000+500+300) + (2000+1000+600) = 5400
+        assertEqual(t!.inputTokens, 5400, "totals input sum incl cache")
+        // output = 200 + 400 = 600
+        assertEqual(t!.outputTokens, 600, "totals output sum")
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: tmp))
+
+        // --- loadTokenTotals: missing file -> nil (no throw) ---
+        assertTrue(loadTokenTotals(statsPath: "/no/such/path_xyz") == nil,
+                   "missing stats file -> nil")
+
+        // --- loadTokenTotals: malformed JSON -> nil ---
+        let bad = NSTemporaryDirectory() + "stats-bad-\(getpid()).json"
+        try? "not json".data(using: .utf8)!.write(to: URL(fileURLWithPath: bad))
+        assertTrue(loadTokenTotals(statsPath: bad) == nil, "bad json -> nil")
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: bad))
+
+        // --- deriveState populates tokenTotals on UP and DOWN ---
+        // Use a stats path that doesn't exist so totals are nil in both
+        // states (verifies the field is threaded through both branches and
+        // that nil degrades cleanly).
+        let noStats = "/no/such/stats-\(getpid()).json"
+        let up = deriveState(.up(KeysResponse(total: 1, activeIndex: 0,
+            keys: [key(0, "active", true)])), now: 0, statsPath: noStats)
+        assertTrue(up.tokenTotals == nil, "up totals nil when no file")
+        let down = deriveState(.down("x"), now: 0, statsPath: noStats)
+        assertTrue(down.tokenTotals == nil, "down totals nil when no file")
     }
 }
 

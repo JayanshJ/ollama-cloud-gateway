@@ -113,6 +113,9 @@ struct StatusState: Equatable {
     let activeKeyIndex: Int?
     // Raw key info for the custom-view menu renderer (nil when down).
     let keyInfos: [KeyInfo]?
+    // Cumulative all-time token totals from Claude Code's stats-cache.json.
+    // nil when unavailable (file missing/unreadable) so the row hides cleanly.
+    let tokenTotals: TokenTotals?
 }
 
 enum PollResult {
@@ -125,6 +128,50 @@ func formatCooldown(_ seconds: Double) -> String {
     let m = secs / 60
     let s = secs % 60
     return String(format: "%dm%02ds", m, s)
+}
+
+/// Cumulative token totals read from Claude Code's stats-cache.json. The menu
+/// bar shows these as a "Total used" row so the user can see all-time usage at
+/// a glance, independent of the per-key weekly/daily bars.
+struct TokenTotals: Equatable {
+    let inputTokens: Int64
+    let outputTokens: Int64
+}
+
+/// Parse stats-cache.json and sum per-model token counts across ALL models.
+/// "input" includes cache reads + cache creation, since those are the bulk of
+/// real usage and "total tokens used" should mean everything that went in.
+/// Returns nil on any read/parse failure so the caller can hide the row.
+func loadTokenTotals(statsPath: String) -> TokenTotals? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: statsPath)) else { return nil }
+    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    guard let usage = root["modelUsage"] as? [String: Any] else { return nil }
+    var inp: Int64 = 0
+    var out: Int64 = 0
+    for (_, v) in usage {
+        guard let m = v as? [String: Any] else { continue }
+        inp += num64(m["inputTokens"]) + num64(m["cacheReadInputTokens"]) + num64(m["cacheCreationInputTokens"])
+        out += num64(m["outputTokens"])
+    }
+    return TokenTotals(inputTokens: inp, outputTokens: out)
+}
+
+private func num64(_ v: Any?) -> Int64 {
+    (v as? NSNumber)?.int64Value ?? 0
+}
+
+/// Compact token formatting: 3.29B / 17.9M / 842k / 999. Raw comma numbers
+/// overflow the 340px menu width, so suffixes keep the row on one line.
+func formatTokens(_ n: Int64) -> String {
+    let absN = n < 0 ? -n : n
+    if absN >= 1_000_000_000 {
+        return String(format: "%.2fB", Double(n) / 1_000_000_000)
+    } else if absN >= 1_000_000 {
+        return String(format: "%.1fM", Double(n) / 1_000_000)
+    } else if absN >= 1_000 {
+        return "\(absN / 1_000)k"
+    }
+    return "\(n)"
 }
 
 /// Format an hours value compactly: <24h -> "Xh", >=24h -> "Xd Yh".
@@ -290,7 +337,11 @@ func transitions(prevLevel: Level?, prevActiveIndex: Int?, cur: StatusState) -> 
     return edges
 }
 
-func deriveState(_ result: PollResult, now: Double) -> StatusState {
+func deriveState(_ result: PollResult, now: Double,
+                  statsPath: String = defaultStatsPath) -> StatusState {
+    // Token totals are independent of gateway health — show the row even
+    // when the gateway is down, as long as stats-cache.json is readable.
+    let totals = loadTokenTotals(statsPath: statsPath)
     switch result {
     case .down(let reason):
         return StatusState(level: .red, glyph: "🔴 DOWN",
@@ -298,7 +349,8 @@ func deriveState(_ result: PollResult, now: Double) -> StatusState {
                            rows: [KeyRow(label: "Gateway", detail: reason,
                                          isActive: false)],
                            activeKeyIndex: nil,
-                           keyInfos: nil)
+                           keyInfos: nil,
+                           tokenTotals: totals)
     case .up(let resp):
         let activeCount = resp.keys.filter { $0.status == "active" }.count
         let hasProblem = resp.keys.contains {
@@ -310,6 +362,11 @@ func deriveState(_ result: PollResult, now: Double) -> StatusState {
                            headline: "Gateway: up",
                            rows: resp.keys.map { rowForKey($0, now: now) },
                            activeKeyIndex: resp.activeIndex,
-                           keyInfos: resp.keys)
+                           keyInfos: resp.keys,
+                           tokenTotals: totals)
     }
 }
+
+/// Default path to Claude Code's cumulative stats file. Overridable in
+/// deriveState only so tests can point it at fixtures.
+private let defaultStatsPath = NSHomeDirectory() + "/.claude/stats-cache.json"

@@ -8,6 +8,7 @@ keys.txt
 # Usage-rotation runtime state: per-key reset anchors + daily samples (local)
 resets.json
 usage-samples.json
+daily-baseline.json
 
 # Built statusbar binaries (regenerate with statusbar/build.sh)
 statusbar/ollama-status-bar
